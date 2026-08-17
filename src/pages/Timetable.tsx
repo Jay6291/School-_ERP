@@ -112,6 +112,19 @@ export default function TimetablePage() {
     [db.classSubjects, active, classId],
   )
 
+  // Fallback: if no classSubjects are mapped for this class, surface all active
+  // session subjects so the dropdown is never empty. The first time a teacher
+  // picks one, we'll auto-create the ClassSubject mapping on save.
+  const availableSubjects = useMemo(() => {
+    if (classSubjects.length > 0) {
+      return classSubjects
+        .map((cs) => ({ cs, subject: subjects.find((s) => s.id === cs.subjectId) }))
+        .filter((x) => x.subject)
+    }
+    // No mapping yet — fall back to all active session subjects
+    return subjects.map((s) => ({ cs: null as any, subject: s }))
+  }, [classSubjects, subjects])
+
   const rooms = useMemo(
     () => (active ? db.rooms.filter((r) => r.sessionId === active.id && r.active) : []),
     [db.rooms, active],
@@ -181,6 +194,37 @@ export default function TimetablePage() {
     notes?: string
   }) {
     if (!entryModal || !active || !classId || !sectionId) return
+    // Auto-map a subject to this class if it's not mapped yet — so the
+    // dropdown stays useful and the timetable entry can be saved.
+    if (payload.subjectId) {
+      const hasMapping = db.classSubjects.some(
+        (cs) => cs.classId === classId && cs.subjectId === payload.subjectId && cs.sessionId === active.id,
+      )
+      if (!hasMapping) {
+        const subject = db.subjects.find((s) => s.id === payload.subjectId)
+        store.setState((s: DB) => ({
+          ...s,
+          classSubjects: [
+            ...s.classSubjects,
+            {
+              id: uid('cs'),
+              sessionId: active.id,
+              classId,
+              subjectId: payload.subjectId!,
+              teacherId: payload.teacherId,
+              periodsPerWeek: 5,
+              active: true,
+              createdAt: nowISO(),
+              updatedAt: nowISO(),
+            },
+          ],
+        }))
+        audit.log(
+          { action: 'create', entity: 'class_subject', entityId: payload.subjectId, entityLabel: subject?.name, description: `Auto-mapped ${subject?.name ?? 'subject'} to class` },
+          user,
+        )
+      }
+    }
     const { day, periodId, existing } = entryModal
     // Run all conflict checks via the shared utility
     const conflict = checkConflict({
@@ -705,7 +749,7 @@ export default function TimetablePage() {
           periodId={entryModal.periodId}
           existing={entryModal.existing}
           classSubjects={classSubjects}
-          subjects={subjects}
+          availableSubjects={availableSubjects}
           teachingStaff={teachingStaff}
           rooms={rooms}
           defaultRoomId={sec?.roomId}
@@ -984,7 +1028,7 @@ function EntryEditModal({
   periodId,
   existing,
   classSubjects,
-  subjects,
+  availableSubjects,
   teachingStaff,
   rooms,
   defaultRoomId,
@@ -995,7 +1039,7 @@ function EntryEditModal({
   periodId: string
   existing: TimetableEntry | null
   classSubjects: any[]
-  subjects: any[]
+  availableSubjects: { cs: any; subject: any }[]
   teachingStaff: any[]
   rooms: Room[]
   defaultRoomId?: string
@@ -1041,10 +1085,14 @@ function EntryEditModal({
         <Field label="Subject" htmlFor="e-sub">
           <select id="e-sub" className="input" value={subjectId} onChange={(e) => setSubjectId(e.target.value)}>
             <option value="">— Select subject —</option>
-            {classSubjects.map((cs) => {
-              const s = subjects.find((x) => x.id === cs.subjectId)
+            {availableSubjects.map(({ cs, subject }) => {
+              const s = subject
               if (!s) return null
-              return <option key={s.id} value={s.id}>{s.name}</option>
+              return (
+                <option key={s.id} value={s.id}>
+                  {s.name} ({s.code}){!cs ? ' · not yet mapped' : ''}
+                </option>
+              )
             })}
           </select>
         </Field>

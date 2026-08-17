@@ -81,6 +81,17 @@ export default function HomeworkPage() {
     [db.subjects, active],
   )
 
+  // Fallback: if no classSubjects are mapped, show all active session subjects.
+  // On save we'll auto-create the missing mapping.
+  const availableSubjects = useMemo(() => {
+    if (classSubjects.length > 0) {
+      return classSubjects
+        .map((cs) => ({ cs, subject: subjects.find((s) => s.id === cs.subjectId) }))
+        .filter((x) => x.subject)
+    }
+    return subjects.map((s) => ({ cs: null as any, subject: s }))
+  }, [classSubjects, subjects])
+
   const list = useMemo(() => {
     if (!active) return [] as Homework[]
     return db.homework
@@ -131,7 +142,26 @@ export default function HomeworkPage() {
 
   function save() {
     if (!active || !validate()) return
-    const cs = db.classSubjects.find((x) => x.classId === form.classId && x.subjectId === form.subjectId)
+    let cs = db.classSubjects.find((x) => x.classId === form.classId && x.subjectId === form.subjectId)
+    // Auto-map subject to class if not already mapped (so the dropdown never
+    // appears "empty" and we keep the integration tight).
+    if (!cs && form.classId && form.subjectId) {
+      const id = uid('cs')
+      const newCs = {
+        id,
+        sessionId: active.id,
+        classId: form.classId,
+        subjectId: form.subjectId,
+        teacherId: undefined,
+        periodsPerWeek: 5,
+        active: true,
+        createdAt: nowISO(),
+        updatedAt: nowISO(),
+      }
+      store.setState((s: DB) => ({ ...s, classSubjects: [...s.classSubjects, newCs] }))
+      cs = newCs as any
+      toast.push('Subject auto-mapped to class', 'success')
+    }
     if (form.id) {
       store.setState((s: DB) => ({
         ...s,
@@ -310,10 +340,14 @@ export default function HomeworkPage() {
           <Field label="Subject" required error={errors.subjectId} htmlFor="hsub">
             <Select id="hsub" value={form.subjectId} onChange={(e) => setForm({ ...form, subjectId: e.target.value })} disabled={!form.classId}>
               <option value="">Select subject</option>
-              {classSubjects.map((cs) => {
-                const s = subjects.find((x) => x.id === cs.subjectId)
+              {availableSubjects.map(({ cs, subject }) => {
+                const s = subject
                 if (!s) return null
-                return <option key={s.id} value={s.id}>{s.name}</option>
+                return (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({s.code}){!cs ? ' · not yet mapped' : ''}
+                  </option>
+                )
               })}
             </Select>
           </Field>

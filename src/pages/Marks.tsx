@@ -62,6 +62,31 @@ export default function MarksPage() {
         return subject ? { config: c, subject } : null
       })
       .filter((x): x is { config: ExamSubjectConfig; subject: NonNullable<typeof x>['subject'] } => x !== null)
+    // Fallback: if no exam subject configs exist, use classSubjects for this
+    // class (with a default config) so the dropdown is never empty.
+    if (list.length === 0) {
+      const csList = db.classSubjects.filter((cs) => cs.classId === classId)
+      list = csList
+        .map((cs) => {
+          const subject = db.subjects.find((s) => s.id === cs.subjectId)
+          if (!subject) return null
+          return {
+            config: {
+              id: `tmp-${cs.id}`,
+              examId,
+              subjectId: subject.id,
+              classId,
+              maxMarks: subject.maxMarks,
+              passMarks: subject.passMarks,
+              examDate: new Date().toISOString().slice(0, 10),
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            } as ExamSubjectConfig,
+            subject,
+          }
+        })
+        .filter((x): x is { config: ExamSubjectConfig; subject: NonNullable<typeof x>['subject'] } => x !== null)
+    }
     // Teacher scope: limit to subjects they teach in this class
     if (user?.role === 'teacher' && user.id) {
       const teacherId = user.id

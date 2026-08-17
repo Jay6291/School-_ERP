@@ -26,6 +26,10 @@ export default function AttendancePage() {
   const [sectionId, setSectionId] = useState('')
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10))
   const [filter, setFilter] = useState<'today' | 'week' | 'month'>('today')
+  /** pending edits: studentId -> { status, lateMinutes? } — not yet saved */
+  const [pending, setPending] = useState<Record<string, { status: AttendanceStatus; lateMinutes?: number }>>({})
+  /** wall-clock of last successful save (for "Last saved …" indicator) */
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null)
 
   const sessionClasses = useMemo(
     () => (active ? db.classes.filter((c) => c.sessionId === active.id).sort((a, b) => a.order - b.order) : []),
@@ -110,78 +114,99 @@ export default function AttendancePage() {
 
   function setStatus(studentId: string, status: AttendanceStatus) {
     if (!active || !classId || !sectionId) return
-    const existing = attendanceForDate.get(studentId)
-    if (existing) {
-      const updated: AttendanceRecord = { ...existing, status, lateMinutes: status === 'late' ? (existing.lateMinutes ?? 10) : undefined, updatedAt: nowISO() }
-      store.setState((s: DB) => ({ ...s, attendance: s.attendance.map((a) => (a.id === existing.id ? updated : a)) }))
-    } else {
-      const id = uid('at')
-      const rec: AttendanceRecord = {
-        id,
-        sessionId: active.id,
-        classId,
-        sectionId,
-        date,
-        studentId,
-        status,
-        lateMinutes: status === 'late' ? 10 : undefined,
-        markedBy: user?.id,
-        createdAt: nowISO(),
-        updatedAt: nowISO(),
-      }
-      store.setState((s: DB) => ({ ...s, attendance: [...s.attendance, rec] }))
-    }
+    // Buffer the change — persist on explicit "Save Attendance".
+    setPending((p) => ({ ...p, [studentId]: { status, lateMinutes: status === 'late' ? (p[studentId]?.lateMinutes ?? 10) : undefined } }))
   }
 
   function markAll(status: AttendanceStatus) {
-    if (!active) return
     students.forEach((s) => {
-      const existing = attendanceForDate.get(s.id)
-      if (existing) {
-        store.setState((st: DB) => ({
-          ...st,
-          attendance: st.attendance.map((a) =>
-            a.id === existing.id ? { ...a, status, lateMinutes: status === 'late' ? 10 : undefined, updatedAt: nowISO() } : a,
-          ),
-        }))
-      } else {
-        const id = uid('at')
-        const rec: AttendanceRecord = {
-          id,
-          sessionId: active.id,
-          classId,
-          sectionId,
-          date,
-          studentId: s.id,
-          status,
-          lateMinutes: status === 'late' ? 10 : undefined,
-          markedBy: user?.id,
-          createdAt: nowISO(),
-          updatedAt: nowISO(),
-        }
-        store.setState((st: DB) => ({ ...st, attendance: [...st.attendance, rec] }))
-      }
+      setPending((p) => ({ ...p, [s.id]: { status, lateMinutes: status === 'late' ? 10 : undefined } }))
     })
-    audit.log(
-      { action: 'create', entity: 'attendance', entityLabel: date, description: `Bulk marked all ${students.length} students as ${status}` },
-      user,
-    )
-    toast.push(`Marked all as ${status}`, 'success')
   }
 
   function clearDay() {
-    if (!active) return
     if (!confirm(`Clear all attendance for ${date}?`)) return
     store.setState((s: DB) => ({
       ...s,
       attendance: s.attendance.filter((a) => !(a.classId === classId && a.sectionId === sectionId && a.date === date)),
     }))
+    setPending({})
     audit.log(
       { action: 'delete', entity: 'attendance', entityLabel: date, description: `Cleared attendance for ${date}` },
       user,
     )
+    setLastSavedAt(new Date().toISOString())
     toast.push('Attendance cleared', 'success')
   }
+
+  function saveAll() {
+    if (!active || !classId || !sectionId) return
+    const entries = Object.entries(pending)
+    if (entries.length === 0) {
+      toast.push('No changes to save', 'warning')
+      return
+    }
+    let created = 0
+    let updated = 0
+    store.setState((s: DB) => {
+      let next = s.attendance
+      entries.forEach(([studentId, change]) => {
+        const existing = next.find(
+          (a) => a.sessionId === active!.id && a.classId === classId && a.sectionId === sectionId && a.date === date && a.studentId === studentId,
+        )
+        if (existing) {
+          updated += 1
+          next = next.map((a) =>
+            a.id === existing.id
+              ? { ...a, status: change.status, lateMinutes: change.lateMinutes, updatedAt: nowISO() }
+              : a,
+          )
+        } else {
+          created += 1
+          next = [
+            ...next,
+            {
+              id: uid('at'),
+              sessionId: active!.id,
+              classId,
+              sectionId,
+              date,
+              studentId,
+              status: change.status,
+              lateMinutes: change.lateMinutes,
+              markedBy: user?.id,
+              createdAt: nowISO(),
+              updatedAt: nowISO(),
+            },
+          ]
+        }
+      })
+      return { ...s, attendance: next }
+    })
+    audit.log(
+      {
+        action: created > 0 && updated === 0 ? 'create' : updated > 0 && created === 0 ? 'update' : 'update',
+        entity: 'attendance',
+        entityLabel: date,
+        description: `Saved attendance for ${date}: ${created} created, ${updated} updated`,
+      },
+      user,
+    )
+    setPending({})
+    setLastSavedAt(new Date().toISOString())
+    toast.push(`Saved — ${created} new, ${updated} updated`, 'success')
+  }
+
+  // Effective status for a student — pending change overrides saved.
+  function effectiveStatus(studentId: string): AttendanceStatus | null {
+    if (pending[studentId]) return pending[studentId].status
+    return attendanceForDate.get(studentId)?.status ?? null
+  }
+
+  // When the user changes class/section/date, drop pending (it's scoped to that combo).
+  useMemo(() => {
+    setPending({})
+  }, [classId, sectionId, date])
 
   const cls = classId ? db.classes.find((c) => c.id === classId) : null
   const sec = sectionId ? db.sections.find((s) => s.id === sectionId) : null
@@ -189,7 +214,27 @@ export default function AttendancePage() {
   return (
     <Layout
       title="Attendance"
-      subtitle="Mark daily attendance per class and section. View student-wise history."
+      subtitle="Mark daily attendance per class and section. Auto-loads saved attendance — click a status to update, then press Save."
+      actions={
+        <div className="flex items-center gap-3">
+          {Object.keys(pending).length > 0 && (
+            <span className="badge-amber">{Object.keys(pending).length} unsaved</span>
+          )}
+          {lastSavedAt && Object.keys(pending).length === 0 && (
+            <span className="text-xs text-emerald-700 flex items-center gap-1">
+              <Icon.Check /> Saved {new Date(lastSavedAt).toLocaleTimeString()}
+            </span>
+          )}
+          <button
+            className="btn-primary"
+            onClick={saveAll}
+            disabled={Object.keys(pending).length === 0}
+            title="Persist all marked statuses to the database"
+          >
+            <Icon.Check /> {Object.keys(pending).length > 0 ? `Save Attendance (${Object.keys(pending).length})` : 'Save Attendance'}
+          </button>
+        </div>
+      }
     >
       <div className="card mb-4 card-pad">
         <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
@@ -240,6 +285,15 @@ export default function AttendancePage() {
           </div>
         )}
 
+        {students.length > 0 && attendanceForDate.size > 0 && (
+          <div className="mt-3 flex items-center gap-2 text-xs text-slate-600 bg-sky-50 border border-sky-200 rounded px-3 py-2">
+            <Icon.Refresh />
+            <span>
+              <b>Editing existing attendance</b> — {attendanceForDate.size} student(s) already marked for {date}. Click any status to update, then press <b>Save Attendance</b>.
+            </span>
+          </div>
+        )}
+
         {students.length > 0 && (
           <div className="mt-3 flex flex-wrap gap-2">
             <button className="btn-secondary btn-sm" onClick={() => markAll('present')}>
@@ -274,9 +328,9 @@ export default function AttendancePage() {
                 </thead>
                 <tbody>
                   {students.map((s) => {
-                    const rec = attendanceForDate.get(s.id)
+                    const status = effectiveStatus(s.id)
                     return (
-                      <tr key={s.id}>
+                      <tr key={s.id} className={pending[s.id] ? 'bg-amber-50/40' : ''}>
                         <td className="font-mono text-xs">{s.rollNo ?? '—'}</td>
                         <td className="text-sm">
                           <div className="font-medium">{fullName(s)}</div>
@@ -287,11 +341,12 @@ export default function AttendancePage() {
                             <button
                               className={
                                 'h-9 w-9 rounded border text-sm font-semibold ' +
-                                (rec?.status === opt.value
+                                (status === opt.value
                                   ? opt.color + ' ring-2 ring-offset-1 ring-brand-400'
                                   : 'border-slate-200 text-slate-500 hover:bg-slate-50')
                               }
                               onClick={() => setStatus(s.id, opt.value)}
+                              title={opt.label}
                             >
                               {opt.short}
                             </button>

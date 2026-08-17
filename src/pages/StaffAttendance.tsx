@@ -32,6 +32,9 @@ export default function StaffAttendancePage() {
   })
   const [clearOpen, setClearOpen] = useState(false)
   const [marked, setMarked] = useState<AttendanceStatus | null>(null)
+  /** Pending edits — staffId -> { status, lateMinutes? } */
+  const [pending, setPending] = useState<Record<string, { status: AttendanceStatus; lateMinutes?: number }>>({})
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null)
 
   // Staff shown in the table — excludes archived/alumni
   const staff = useMemo(
@@ -102,75 +105,77 @@ export default function StaffAttendancePage() {
 
   function setStatus(staffId: string, status: AttendanceStatus) {
     if (!active) return
-    const existing = attendanceForDate.get(staffId)
-    if (existing) {
-      const updated: StaffAttendanceRecord = {
-        ...existing,
-        status,
-        lateMinutes: status === 'late' ? (existing.lateMinutes ?? 10) : undefined,
-        updatedAt: nowISO(),
-      }
-      store.setState((s: DB) => ({
-        ...s,
-        staffAttendance: s.staffAttendance!.map((a) => (a.id === existing.id ? updated : a)),
-      }))
-    } else {
-      const id = uid('sat')
-      const rec: StaffAttendanceRecord = {
-        id,
-        sessionId: active.id,
-        date,
-        staffId,
-        status,
-        lateMinutes: status === 'late' ? 10 : undefined,
-        markedBy: user?.id,
-        createdAt: nowISO(),
-        updatedAt: nowISO(),
-      }
-      store.setState((s: DB) => ({ ...s, staffAttendance: [...(s.staffAttendance ?? []), rec] }))
-    }
+    // Buffer change — persist on explicit Save.
+    setPending((p) => ({ ...p, [staffId]: { status, lateMinutes: status === 'late' ? (p[staffId]?.lateMinutes ?? 10) : undefined } }))
   }
 
   function markAll(status: AttendanceStatus) {
     if (!active) return
     setMarked(status)
     filteredStaff.forEach((s) => {
-      const existing = attendanceForDate.get(s.id)
-      if (existing) {
-        store.setState((st: DB) => ({
-          ...st,
-          staffAttendance: st.staffAttendance!.map((a) =>
+      setPending((p) => ({ ...p, [s.id]: { status, lateMinutes: status === 'late' ? 10 : undefined } }))
+    })
+  }
+
+  function saveAll() {
+    if (!active) return
+    const entries = Object.entries(pending)
+    if (entries.length === 0) {
+      toast.push('No changes to save', 'warning')
+      return
+    }
+    let created = 0
+    let updated = 0
+    store.setState((s: DB) => {
+      let next = s.staffAttendance ?? []
+      entries.forEach(([staffId, change]) => {
+        const existing = next.find(
+          (a) => a.date === date && a.sessionId === active!.id && a.staffId === staffId,
+        )
+        if (existing) {
+          updated += 1
+          next = next.map((a) =>
             a.id === existing.id
-              ? { ...a, status, lateMinutes: status === 'late' ? 10 : undefined, updatedAt: nowISO() }
+              ? { ...a, status: change.status, lateMinutes: change.lateMinutes, updatedAt: nowISO() }
               : a,
-          ),
-        }))
-      } else {
-        const id = uid('sat')
-        const rec: StaffAttendanceRecord = {
-          id,
-          sessionId: active.id,
-          date,
-          staffId: s.id,
-          status,
-          lateMinutes: status === 'late' ? 10 : undefined,
-          markedBy: user?.id,
-          createdAt: nowISO(),
-          updatedAt: nowISO(),
+          )
+        } else {
+          created += 1
+          next = [
+            ...next,
+            {
+              id: uid('sat'),
+              sessionId: active!.id,
+              date,
+              staffId,
+              status: change.status,
+              lateMinutes: change.lateMinutes,
+              markedBy: user?.id,
+              createdAt: nowISO(),
+              updatedAt: nowISO(),
+            },
+          ]
         }
-        store.setState((st: DB) => ({ ...st, staffAttendance: [...(st.staffAttendance ?? []), rec] }))
-      }
+      })
+      return { ...s, staffAttendance: next }
     })
     audit.log(
       {
-        action: 'create',
+        action: created > 0 && updated === 0 ? 'create' : 'update',
         entity: 'staff_attendance',
         entityLabel: date,
-        description: `Bulk marked all ${filteredStaff.length} staff as ${status}`,
+        description: `Saved staff attendance for ${date}: ${created} created, ${updated} updated`,
       },
       user,
     )
-    toast.push(`Marked all as ${status}`, 'success')
+    setPending({})
+    setLastSavedAt(new Date().toISOString())
+    toast.push(`Saved — ${created} new, ${updated} updated`, 'success')
+  }
+
+  function effectiveStatus(staffId: string): AttendanceStatus | null {
+    if (pending[staffId]) return pending[staffId].status
+    return attendanceForDate.get(staffId)?.status ?? null
   }
 
   function clearDay() {
@@ -187,12 +192,39 @@ export default function StaffAttendancePage() {
     )
     toast.push('Staff attendance cleared', 'success')
     setClearOpen(false)
+    setPending({})
+    setLastSavedAt(new Date().toISOString())
   }
+
+  // Drop pending when date/filters change
+  useMemo(() => {
+    setPending({})
+  }, [date])
 
   return (
     <Layout
       title="Staff Attendance"
-      subtitle="Mark daily attendance for staff and teachers. View per-person history (last 30 days)."
+      subtitle="Mark daily attendance for staff and teachers. Auto-loads saved attendance — click a status to update, then press Save."
+      actions={
+        <div className="flex items-center gap-3">
+          {Object.keys(pending).length > 0 && (
+            <span className="badge-amber">{Object.keys(pending).length} unsaved</span>
+          )}
+          {lastSavedAt && Object.keys(pending).length === 0 && (
+            <span className="text-xs text-emerald-700 flex items-center gap-1">
+              <Icon.Check /> Saved {new Date(lastSavedAt).toLocaleTimeString()}
+            </span>
+          )}
+          <button
+            className="btn-primary"
+            onClick={saveAll}
+            disabled={Object.keys(pending).length === 0}
+            title="Persist all marked statuses to the database"
+          >
+            <Icon.Check /> {Object.keys(pending).length > 0 ? `Save (${Object.keys(pending).length})` : 'Save Attendance'}
+          </button>
+        </div>
+      }
     >
       <div className="grid grid-cols-2 md:grid-cols-6 gap-3 mb-4">
         {STATUS_OPTIONS.map((s) => (
@@ -208,6 +240,15 @@ export default function StaffAttendancePage() {
           </div>
         ))}
       </div>
+
+      {attendanceForDate.size > 0 && filteredStaff.length > 0 && (
+        <div className="mb-3 flex items-center gap-2 text-xs text-slate-600 bg-sky-50 border border-sky-200 rounded px-3 py-2">
+          <Icon.Refresh />
+          <span>
+            <b>Editing existing attendance</b> — {attendanceForDate.size} staff already marked for {date}. Click any status to update, then press <b>Save Attendance</b>.
+          </span>
+        </div>
+      )}
 
       <div className="card mb-4 card-pad">
         <div className="grid grid-cols-1 md:grid-cols-6 gap-3 items-end">
@@ -281,7 +322,7 @@ export default function StaffAttendancePage() {
                   return a?.status === filter.statusFilter
                 })
                 .map((s) => {
-                  const a = attendanceForDate.get(s.id)
+                  const status = effectiveStatus(s.id)
                   const summary = perStaffSummary.get(s.id) ?? { present: 0, absent: 0, late: 0, leave: 0, halfDay: 0, total: 0 }
                   const pct = summary.total === 0 ? 0 : Math.round(((summary.present + summary.halfDay * 0.5) / summary.total) * 100)
                   const dept = db.departments.find((d) => d.id === s.departmentId)?.name ?? '—'
@@ -308,10 +349,10 @@ export default function StaffAttendancePage() {
                         <div className="text-slate-400">{des}</div>
                       </td>
                       <td>
-                        {a ? (
-                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold border ${STATUS_OPTIONS.find((x) => x.value === a.status)?.color}`}>
-                            {STATUS_OPTIONS.find((x) => x.value === a.status)?.short}
-                            <span className="ml-1 capitalize">{a.status.replace('_', ' ')}</span>
+                        {status ? (
+                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold border ${STATUS_OPTIONS.find((x) => x.value === status)?.color}`}>
+                            {STATUS_OPTIONS.find((x) => x.value === status)?.short}
+                            <span className="ml-1 capitalize">{status.replace('_', ' ')}</span>
                           </span>
                         ) : (
                           <span className="text-xs text-slate-400">Unmarked</span>
@@ -328,7 +369,7 @@ export default function StaffAttendancePage() {
                       <td>
                         <div className="flex flex-wrap gap-1">
                           {STATUS_OPTIONS.map((s2) => {
-                            const isActive = a?.status === s2.value
+                            const isActive = status === s2.value
                             return (
                               <button
                                 key={s2.value}
