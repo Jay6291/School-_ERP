@@ -54,10 +54,20 @@ export default function HomeworkPage() {
   const [filterClass, setFilterClass] = useState('')
   const [filterSubject, setFilterSubject] = useState('')
 
-  const sessionClasses = useMemo(
-    () => (active ? db.classes.filter((c) => c.sessionId === active.id).sort((a, b) => a.order - b.order) : []),
-    [db.classes, active],
-  )
+  const sessionClasses = useMemo(() => {
+    if (!active) return []
+    let list = db.classes.filter((c) => c.sessionId === active.id)
+    // Teacher scope: limit to classes where they teach
+    if (user?.role === 'teacher' && user.id) {
+      const t = user.id
+      const ids = new Set<string>()
+      db.classSubjects.filter((cs) => cs.teacherId === t).forEach((cs) => ids.add(cs.classId))
+      db.classes.filter((c) => c.classTeacherId === t).forEach((c) => ids.add(c.id))
+      db.sections.filter((s) => s.classTeacherId === t).forEach((s) => ids.add(s.classId))
+      list = list.filter((c) => ids.has(c.id))
+    }
+    return list.sort((a, b) => a.order - b.order)
+  }, [db.classes, db.classSubjects, db.sections, active, user])
   const classSections = useMemo(
     () => (form.classId ? db.sections.filter((s) => s.classId === form.classId) : []),
     [db.sections, form.classId],

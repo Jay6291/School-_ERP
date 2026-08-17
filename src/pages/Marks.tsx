@@ -34,11 +34,20 @@ export default function MarksPage() {
 
   const applicableClasses = useMemo(() => {
     if (!active) return []
-    return db.classes
+    let list = db.classes
       .filter((c) => c.sessionId === active.id)
       .filter((c) => (exam?.classIds.length === 0 ? true : exam?.classIds.includes(c.id)))
-      .sort((a, b) => a.order - b.order)
-  }, [db.classes, active, exam])
+    // Teacher scope: limit to classes where they teach (via classSubjects or class-teacher / section-teacher)
+    if (user?.role === 'teacher' && user.id) {
+      const teacherId = user.id
+      const teacherClassIds = new Set<string>()
+      db.classSubjects.filter((cs) => cs.teacherId === teacherId).forEach((cs) => teacherClassIds.add(cs.classId))
+      db.classes.filter((c) => c.classTeacherId === teacherId).forEach((c) => teacherClassIds.add(c.id))
+      db.sections.filter((s) => s.classTeacherId === teacherId).forEach((s) => teacherClassIds.add(s.classId))
+      list = list.filter((c) => teacherClassIds.has(c.id))
+    }
+    return list.sort((a, b) => a.order - b.order)
+  }, [db.classes, db.classSubjects, db.sections, active, exam, user])
 
   useEffect(() => {
     if (!classId && applicableClasses[0]) setClassId(applicableClasses[0].id)
@@ -46,14 +55,23 @@ export default function MarksPage() {
 
   const applicableSubjects = useMemo(() => {
     if (!classId || !examId) return []
-    return db.examSubjectConfigs
+    let list = db.examSubjectConfigs
       .filter((c) => c.examId === examId && c.classId === classId)
       .map((c) => {
         const subject = db.subjects.find((s) => s.id === c.subjectId)
         return subject ? { config: c, subject } : null
       })
       .filter((x): x is { config: ExamSubjectConfig; subject: NonNullable<typeof x>['subject'] } => x !== null)
-  }, [db.examSubjectConfigs, db.subjects, examId, classId])
+    // Teacher scope: limit to subjects they teach in this class
+    if (user?.role === 'teacher' && user.id) {
+      const teacherId = user.id
+      const taughtSubjectIds = new Set(
+        db.classSubjects.filter((cs) => cs.classId === classId && cs.teacherId === teacherId).map((cs) => cs.subjectId),
+      )
+      list = list.filter((s) => taughtSubjectIds.has(s.subject.id))
+    }
+    return list
+  }, [db.examSubjectConfigs, db.subjects, db.classSubjects, examId, classId, user])
 
   useEffect(() => {
     if (!subjectId && applicableSubjects[0]) setSubjectId(applicableSubjects[0].subject.id)

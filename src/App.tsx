@@ -37,6 +37,7 @@ const ReportCards = lazy(() => import('@/pages/ReportCards'))
 const Rooms = lazy(() => import('@/pages/Rooms'))
 const Leaves = lazy(() => import('@/pages/Leaves'))
 const Refunds = lazy(() => import('@/pages/Refunds'))
+const StaffAttendance = lazy(() => import('@/pages/StaffAttendance'))
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const { user } = useAuth()
@@ -105,6 +106,7 @@ export default function App() {
             <Route path="/academics/marks" element={<RequireAuth><Marks /></RequireAuth>} />
             <Route path="/academics/report-cards" element={<RequireAuth><ReportCards /></RequireAuth>} />
             <Route path="/academics/rooms" element={<RequireAuth><Rooms /></RequireAuth>} />
+            <Route path="/academics/staff-attendance" element={<RequireAuth><StaffAttendance /></RequireAuth>} />
             <Route path="/leaves" element={<RequireAuth><Leaves /></RequireAuth>} />
             <Route path="/fees/refunds" element={<RequireAuth><Refunds /></RequireAuth>} />
             <Route path="*" element={<NotFound />} />

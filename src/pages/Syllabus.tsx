@@ -7,6 +7,7 @@ import { useToast } from '@/components/Toast'
 import { Field, TextInput, Select, FormSection } from '@/components/Field'
 import { uid, nowISO } from '@/utils/id'
 import { store } from '@/store/db'
+import { fileSize } from '@/utils/format'
 import type { SyllabusChapter, SyllabusTopic, DB } from '@/types'
 
 export default function SyllabusPage() {
@@ -100,12 +101,54 @@ export default function SyllabusPage() {
       const newChapter: SyllabusChapter = { ...edit, id, createdAt: nowISO(), updatedAt: nowISO() }
       store.setState((s: DB) => ({ ...s, syllabus: [...s.syllabus, newChapter] }))
       audit.log(
-        { action: 'create', entity: 'syllabus', entityId: id, entityLabel: edit.title, description: `Added chapter "${edit.title}"` },
+        { action: 'create', entity: 'syllabus', entityId: id, entityLabel: edit.title, description: `Added chapter "${edit.title}"${edit.fileName ? ` with attachment "${edit.fileName}"` : ''}` },
         user,
       )
       toast.push('Chapter added', 'success')
     }
     setOpen(false)
+  }
+
+  function onFile(file: File | null) {
+    if (!edit) return
+    if (!file) {
+      setEdit({ ...edit, fileName: undefined, fileMime: undefined, fileSize: undefined, fileDataUrl: undefined })
+      return
+    }
+    if (file.size > 1024 * 1024 * 5) {
+      toast.push('Max file size is 5 MB', 'error')
+      return
+    }
+    const allowed = [
+      'application/pdf',
+      'image/png',
+      'image/jpeg',
+      'image/jpg',
+      'image/webp',
+      'application/msword',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'application/vnd.ms-excel',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'text/plain',
+    ]
+    if (!allowed.includes(file.type)) {
+      toast.push('File type not allowed. Use PDF, image, doc, or text.', 'error')
+      return
+    }
+    const reader = new FileReader()
+    reader.onload = () => {
+      setEdit({
+        ...edit,
+        fileName: file.name,
+        fileMime: file.type,
+        fileSize: file.size,
+        fileDataUrl: String(reader.result ?? ''),
+        uploadedBy: user?.id,
+        uploadedAt: nowISO(),
+      })
+      toast.push(`File "${file.name}" attached`, 'success')
+    }
+    reader.readAsDataURL(file)
   }
 
   function handleDelete() {
@@ -244,6 +287,18 @@ export default function SyllabusPage() {
                   </li>
                 ))}
               </ul>
+              {c.fileName && (
+                <div className="mt-2 flex items-center gap-2 text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded px-2 py-1">
+                  <Icon.Upload />
+                  <a href={c.fileDataUrl} download={c.fileName} className="text-brand-700 hover:underline font-medium">
+                    {c.fileName}
+                  </a>
+                  <span className="text-slate-400">· {fileSize(c.fileSize ?? 0)}</span>
+                  <span className="ml-auto text-slate-400">
+                    {c.uploadedAt ? `Uploaded ${new Date(c.uploadedAt).toLocaleDateString()}` : ''}
+                  </span>
+                </div>
+              )}
               <NewTopicInline onAdd={(title) => addTopic(c, title)} />
             </div>
           ))}
@@ -256,6 +311,7 @@ export default function SyllabusPage() {
           onChange={setEdit}
           onClose={() => setOpen(false)}
           onSave={save}
+          onFile={onFile}
         />
       )}
 
@@ -308,11 +364,13 @@ function ChapterEditModal({
   onChange,
   onClose,
   onSave,
+  onFile,
 }: {
   chapter: SyllabusChapter
   onChange: (c: SyllabusChapter) => void
   onClose: () => void
   onSave: () => void
+  onFile: (f: File | null) => void
 }) {
   const [newTopic, setNewTopic] = useState('')
   return (
@@ -347,6 +405,22 @@ function ChapterEditModal({
         <div>
           <Field label="Progress %" htmlFor="chp">
             <TextInput id="chp" type="number" min={0} max={100} value={chapter.progressPercent} onChange={(e) => onChange({ ...chapter, progressPercent: Math.max(0, Math.min(100, Number(e.target.value))) })} />
+          </Field>
+        </div>
+        <div className="md:col-span-2">
+          <Field label="Syllabus file (PDF / image / doc, max 5 MB)" hint="Optional — upload the official syllabus document for this chapter">
+            <input
+              type="file"
+              className="input"
+              accept="application/pdf,image/*,.doc,.docx,.xls,.xlsx,.txt"
+              onChange={(e) => onFile(e.target.files?.[0] ?? null)}
+            />
+            {chapter.fileName && (
+              <div className="text-xs text-slate-500 mt-1">
+                <b>{chapter.fileName}</b> · {fileSize(chapter.fileSize ?? 0)}
+                {chapter.uploadedAt && <> · uploaded {new Date(chapter.uploadedAt).toLocaleDateString()}</>}
+              </div>
+            )}
           </Field>
         </div>
       </FormSection>

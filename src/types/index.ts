@@ -694,6 +694,14 @@ export interface SyllabusChapter {
   topics: SyllabusTopic[]
   /** 0-100, % of chapter completed */
   progressPercent: number
+  /** Optional syllabus file (PDF, image, doc) — used for full syllabus upload */
+  fileName?: string
+  fileMime?: string
+  fileSize?: number
+  fileDataUrl?: string
+  /** User id who uploaded the file (for audit) */
+  uploadedBy?: ID
+  uploadedAt?: string
   createdAt: string
   updatedAt: string
 }
@@ -808,6 +816,23 @@ export interface Mark {
   updatedAt: string
 }
 
+// ---------- Staff Attendance ----------
+
+export interface StaffAttendanceRecord {
+  id: ID
+  sessionId: ID
+  /** yyyy-mm-dd */
+  date: string
+  staffId: ID
+  status: AttendanceStatus
+  /** Minutes late (only when status === 'late') */
+  lateMinutes?: number
+  remark?: string
+  markedBy?: ID // user id who marked
+  createdAt: string
+  updatedAt: string
+}
+
 // ---------- Database shape ----------
 
 export interface DB {
@@ -854,6 +879,8 @@ export interface DB {
   // v7+ — Leave Management & Refunds
   leaves?: LeaveApplication[]
   refunds?: FeeRefund[]
+  // v8+ — Staff Attendance (separate from student attendance)
+  staffAttendance?: StaffAttendanceRecord[]
   audit: AuditLogEntry[]
 }
 

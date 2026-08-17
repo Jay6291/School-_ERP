@@ -3,7 +3,7 @@ import { Layout } from '@/components/Layout'
 import { Icon } from '@/components/Icons'
 import { useDB, useActiveSession } from '@/store/useDB'
 import { fullName, formatDate } from '@/utils/format'
-import { printElement, downloadElementAsHtml } from '@/utils/print'
+import { printElement, downloadElementAsPdf, downloadElementAsHtml } from '@/utils/print'
 import type { DB, Examination, Student } from '@/types'
 
 export default function ReportCardsPage() {
@@ -79,6 +79,25 @@ export default function ReportCardsPage() {
     const halfDayCount = att.filter((a) => a.status === 'half_day').length
     const attendancePct = att.length === 0 ? 0 : Math.round(((presentCount + halfDayCount * 0.5) / att.length) * 100)
 
+    // Highest / lowest / rank
+    const classStudents = db.students
+      .filter((s) => s.sessionId === student.sessionId && s.classId === student.classId)
+    const allPcts = classStudents
+      .map((s) => {
+        const sm = db.marks.filter((m) => m.examId === ex.id && m.studentId === s.id && !m.absent)
+        const st = sm.reduce((a, c) => a + c.marksObtained, 0)
+        const mx = sm.reduce((a, c) => {
+          const cfg = db.examSubjectConfigs.find((cc) => cc.id === c.examSubjectConfigId)
+          return a + (cfg?.maxMarks ?? 0)
+        }, 0)
+        return { id: s.id, pct: mx === 0 ? 0 : Math.round((st / mx) * 100) }
+      })
+      .sort((a, b) => b.pct - a.pct)
+    const myRank = allPcts.findIndex((p) => p.id === student.id) + 1
+    const totalClassmates = allPcts.length
+    const highest = allPcts[0]?.pct ?? 0
+    const lowest = allPcts[allPcts.length - 1]?.pct ?? 0
+
     return {
       subjectResults,
       totalMarks,
@@ -89,13 +108,17 @@ export default function ReportCardsPage() {
       failedCount: countableMarks.length - passed.length,
       absentCount: absent.length,
       attendance: { total: att.length, present: presentCount, absent: absentCount, late: lateCount, leave: leaveCount, halfDay: halfDayCount, pct: attendancePct },
+      rank: myRank,
+      totalClassmates,
+      highest,
+      lowest,
     }
   }
 
   return (
     <Layout
       title="Report Cards"
-      subtitle="Generate per-student report cards from marks and attendance."
+      subtitle="Generate per-student report cards from marks and attendance. Print or download as PDF."
     >
       <div className="card mb-4 card-pad">
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -138,30 +161,34 @@ export default function ReportCardsPage() {
           (() => {
             const student = students.find((s) => s.id === studentId)!
             const r = buildReport(student, exam)
-            const filename = `ReportCard_${student.admissionNo}_${exam.name.replace(/[^a-z0-9]+/gi, '_')}.html`
+            const filenameBase = `ReportCard_${student.admissionNo}_${exam.name.replace(/[^a-z0-9]+/gi, '_')}`
             return (
-              <div className="card card-pad">
-                <div className="flex items-center justify-between flex-wrap gap-2 mb-3">
-                  <h3 className="text-sm font-semibold text-slate-700">Report card preview</h3>
+              <div className="space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="text-sm text-slate-600">
+                    <b>Report card preview</b> — Print-ready A4 layout.
+                  </div>
                   <div className="flex flex-wrap gap-2">
-                    <button
-                      className="btn-primary btn-sm"
-                      onClick={() => printElement('report-card-print', `Report — ${fullName(student)}`)}
-                    >
+                    <button className="btn-primary btn-sm" onClick={() => printElement('report-card-print', `Report — ${fullName(student)}`)}>
                       <Icon.Print /> Print
                     </button>
                     <button
                       className="btn-secondary btn-sm"
-                      onClick={() =>
-                        downloadElementAsHtml('report-card-print', filename, `Report — ${fullName(student)}`)
-                      }
+                      onClick={() => downloadElementAsPdf('report-card-print', `${filenameBase}.pdf`)}
+                      title="Save as PDF (uses browser print-to-PDF — pick 'Save as PDF' as the printer)"
                     >
-                      <Icon.Export /> Download
+                      <Icon.Export /> Save PDF
+                    </button>
+                    <button
+                      className="btn-secondary btn-sm"
+                      onClick={() => downloadElementAsHtml('report-card-print', `${filenameBase}.html`, `Report — ${fullName(student)}`)}
+                    >
+                      <Icon.Import /> HTML
                     </button>
                   </div>
                 </div>
-                <ReportCardView student={student} exam={exam} report={r} db={db} />
-                <div className="hidden print:block" id="report-card-print">
+
+                <div id="report-card-print" className="bg-white">
                   <ReportCardView student={student} exam={exam} report={r} db={db} />
                 </div>
               </div>
@@ -169,8 +196,16 @@ export default function ReportCardsPage() {
           })()
         )
       ) : (
-        // Class-wise grid
-        <ClassReportGrid exam={exam} students={students} buildReport={buildReport} db={db} />
+        <ClassReportGrid
+          exam={exam}
+          students={students}
+          buildReport={buildReport}
+          db={db}
+          onDownload={(s) => {
+            setStudentId(s.id)
+            setView('student')
+          }}
+        />
       )}
     </Layout>
   )
@@ -181,13 +216,14 @@ function ClassReportGrid({
   students,
   buildReport,
   db,
+  onDownload,
 }: {
   exam: Examination
   students: Student[]
   buildReport: (s: Student, e: Examination) => any
   db: DB
+  onDownload: (s: Student) => void
 }) {
-  // Group students by class
   const byClass = new Map<string, Student[]>()
   students.forEach((s) => {
     if (!byClass.has(s.classId)) byClass.set(s.classId, [])
@@ -204,6 +240,7 @@ function ClassReportGrid({
               <table className="table">
                 <thead>
                   <tr>
+                    <th>Rank</th>
                     <th>Roll</th>
                     <th>Student</th>
                     <th>Total Marks</th>
@@ -212,13 +249,19 @@ function ClassReportGrid({
                     <th>Grade</th>
                     <th>Pass/Fail</th>
                     <th>Attendance</th>
+                    <th>PDF</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {list.map((s) => {
-                    const r = buildReport(s, exam)
-                    return (
+                  {list
+                    .map((s) => ({ s, r: buildReport(s, exam) }))
+                    .sort((a, b) => b.r.percentage - a.r.percentage)
+                    .map(({ s, r }, i) => (
                       <tr key={s.id}>
+                        <td className="font-mono">
+                          {i + 1}
+                          {i === 0 && <span className="ml-1 text-amber-500">★</span>}
+                        </td>
                         <td className="font-mono text-xs">{s.rollNo ?? '—'}</td>
                         <td className="text-sm">{fullName(s)}</td>
                         <td className="font-mono">{r.totalMarks}</td>
@@ -242,9 +285,13 @@ function ClassReportGrid({
                           )}
                         </td>
                         <td className="font-mono text-xs">{r.attendance.pct}%</td>
+                        <td>
+                          <button className="btn-secondary btn-sm" onClick={() => onDownload(s)}>
+                            <Icon.Export />
+                          </button>
+                        </td>
                       </tr>
-                    )
-                  })}
+                    ))}
                 </tbody>
               </table>
             </div>
@@ -255,67 +302,97 @@ function ClassReportGrid({
   )
 }
 
+/**
+ * Premium, modern, print-friendly report card.
+ *  - Print-only when window.print() is invoked (uses @media print)
+ *  - Two-column marks + summary
+ *  - Rank / Highest / Lowest / Avg
+ *  - A4 page size, 10mm margins, A-grade typography
+ */
 function ReportCardView({ student, exam, report, db }: { student: Student; exam: Examination; report: any; db: DB }) {
   const cls = db.classes.find((c) => c.id === student.classId)
   const sec = db.sections.find((s) => s.id === student.sectionId)
   const session = db.sessions.find((s) => s.id === student.sessionId)
   const generated = new Date().toISOString().slice(0, 10)
+  const fullAddr = [db.settings.address.line1, db.settings.address.line2, db.settings.address.city, db.settings.address.state, db.settings.address.pincode]
+    .filter(Boolean)
+    .join(', ')
+
+  const resultLine =
+    report.failedCount === 0 && report.absentCount === 0
+      ? { text: 'PROMOTED', color: '#047857' }
+      : report.absentCount > 0
+      ? { text: 'PARTIAL · SOME ABSENT', color: '#b45309' }
+      : { text: 'NEEDS IMPROVEMENT', color: '#b91c1c' }
+
   return (
-    <div className="rc-card" style={{ maxWidth: 800, margin: '0 auto' }}>
-      {/* School header */}
-      <div className="flex items-center gap-3 pb-3 border-b-2 border-slate-300">
+    <div className="rc-card">
+      {/* Decorative top band */}
+      <div className="rc-topband">
+        <div className="rc-topband-strip" />
+        <div className="rc-topband-strip" />
+        <div className="rc-topband-strip" />
+      </div>
+
+      {/* Header */}
+      <div className="rc-header">
         {db.settings.logoDataUrl ? (
-          <img src={db.settings.logoDataUrl} alt="logo" className="rc-photo" style={{ width: 60, height: 60, borderRadius: 6 }} />
+          <img src={db.settings.logoDataUrl} alt="logo" className="rc-logo" />
         ) : (
-          <div className="rc-photo flex items-center justify-center bg-brand-50 text-brand-700 text-xl font-bold" style={{ width: 60, height: 60, borderRadius: 6 }}>
-            {db.settings.name.slice(0, 1)}
-          </div>
+          <div className="rc-logo-fallback">{db.settings.name.slice(0, 1).toUpperCase()}</div>
         )}
-        <div className="flex-1 text-center">
-          <h2 className="text-xl font-bold uppercase tracking-wide text-slate-900">{db.settings.name}</h2>
-          <p className="text-xs text-slate-500">
-            {[db.settings.address.line1, db.settings.address.city, db.settings.address.state, db.settings.address.pincode]
-              .filter(Boolean)
-              .join(', ')}
-          </p>
-          <p className="text-xs text-slate-500">
-            {[db.settings.phone, db.settings.email].filter(Boolean).join(' · ')}
-          </p>
+        <div className="rc-school">
+          <div className="rc-school-name">{db.settings.name}</div>
+          {fullAddr && <div className="rc-school-addr">{fullAddr}</div>}
+          <div className="rc-school-meta">
+            {[db.settings.phone, db.settings.email, db.settings.website].filter(Boolean).join(' · ')}
+          </div>
         </div>
         {student.photo ? (
           <img src={student.photo} alt="student" className="rc-photo" />
         ) : (
-          <div className="rc-photo flex items-center justify-center bg-slate-100 text-slate-400 text-2xl font-semibold">
+          <div className="rc-photo-fallback">
             {student.firstName[0]}
             {student.lastName[0]}
           </div>
         )}
       </div>
-      <div className="text-center my-2">
-        <h3 className="text-sm font-semibold uppercase tracking-wider">Report Card · {exam.name}</h3>
-        <p className="text-[10px] text-slate-500">
-          {formatDate(exam.startDate, db.settings.dateFormat)} → {formatDate(exam.endDate, db.settings.dateFormat)} · Academic Session {session?.name ?? '—'}
-        </p>
+
+      {/* Title bar */}
+      <div className="rc-titlebar">
+        <div className="rc-title">REPORT CARD</div>
+        <div className="rc-subtitle">
+          {exam.name} · {formatDate(exam.startDate, db.settings.dateFormat)} → {formatDate(exam.endDate, db.settings.dateFormat)} · Academic Session {session?.name ?? '—'}
+        </div>
       </div>
 
-      {/* Student details */}
-      <div className="grid grid-cols-2 md:grid-cols-3 gap-x-4 gap-y-1 text-sm mb-3 p-2 rounded border border-slate-200">
-        <KV k="Student Name" v={fullName(student)} />
-        <KV k="Admission No." v={student.admissionNo} />
-        <KV k="Roll No." v={student.rollNo?.toString() ?? '—'} />
-        <KV k="Class / Section" v={`${cls?.name ?? '—'} / ${sec?.name ?? '—'}`} />
-        <KV k="Date of Birth" v={formatDate(student.dob, db.settings.dateFormat)} />
-        <KV k="Gender" v={student.gender ? student.gender.charAt(0).toUpperCase() + student.gender.slice(1) : '—'} />
-        <KV k="Father / Guardian" v={student.primaryGuardian?.name ?? '—'} />
-        <KV k="Guardian Phone" v={student.primaryGuardian?.phone ?? '—'} />
-        <KV k="Generated On" v={formatDate(generated, db.settings.dateFormat)} />
+      {/* Student info + quick stats */}
+      <div className="rc-info">
+        <div className="rc-info-grid">
+          <KV k="Student Name" v={fullName(student)} big />
+          <KV k="Admission No." v={student.admissionNo} mono />
+          <KV k="Roll No." v={student.rollNo?.toString() ?? '—'} mono />
+          <KV k="Class / Section" v={`${cls?.name ?? '—'} / ${sec?.name ?? '—'}`} />
+          <KV k="Date of Birth" v={formatDate(student.dob, db.settings.dateFormat)} />
+          <KV k="Gender" v={student.gender ? student.gender.charAt(0).toUpperCase() + student.gender.slice(1) : '—'} />
+          <KV k="Father / Guardian" v={student.primaryGuardian?.name ?? '—'} />
+          <KV k="Guardian Phone" v={student.primaryGuardian?.phone ?? '—'} mono />
+          <KV k="Generated On" v={formatDate(generated, db.settings.dateFormat)} />
+        </div>
+        <div className="rc-quickstats">
+          <QuickStat label="Percentage" value={`${report.percentage}%`} accent="#2563eb" />
+          <QuickStat label="Grade" value={report.overallGrade} accent="#0f766e" />
+          <QuickStat label="Class Rank" value={`${report.rank} / ${report.totalClassmates}`} accent="#7c3aed" />
+          <QuickStat label="Attendance" value={`${report.attendance.pct}%`} accent="#059669" />
+        </div>
       </div>
 
       {/* Marks table */}
-      <table className="table">
+      <div className="rc-section-title">Scholastic Areas</div>
+      <table className="rc-marks">
         <thead>
           <tr>
-            <th style={{ width: '32%' }}>Subject</th>
+            <th className="text-left">Subject</th>
             <th>Max</th>
             <th>Pass</th>
             <th>Obtained</th>
@@ -328,70 +405,62 @@ function ReportCardView({ student, exam, report, db }: { student: Student; exam:
           {report.subjectResults.map((r: any) => (
             <tr key={r.subject.id}>
               <td>
-                <div className="font-medium">{r.subject.name}</div>
-                <div className="text-[10px] text-slate-500 font-mono">{r.subject.code}</div>
+                <div className="rc-subj">{r.subject.name}</div>
+                <div className="rc-subj-code">{r.subject.code}</div>
               </td>
-              <td className="font-mono">{r.cfg.maxMarks}</td>
-              <td className="font-mono">{r.cfg.passMarks}</td>
-              <td className="font-mono">{r.marks.absent ? 'AB' : r.marks.marksObtained}</td>
-              <td className="font-mono">{r.marks.absent ? '—' : `${r.pct}%`}</td>
+              <td className="rc-num">{r.cfg.maxMarks}</td>
+              <td className="rc-num">{r.cfg.passMarks}</td>
+              <td className="rc-num rc-strong">{r.marks.absent ? 'AB' : r.marks.marksObtained}</td>
+              <td className="rc-num">{r.marks.absent ? '—' : `${r.pct}%`}</td>
+              <td><span className={'rc-pill rc-pill-' + (r.grade === 'A+' || r.grade === 'A' ? 'green' : r.grade === 'B+' || r.grade === 'B' ? 'blue' : r.grade === 'C' || r.grade === 'D' ? 'amber' : 'red')}>{r.grade}</span></td>
               <td>
-                <span className={
-                  'badge ' +
-                  (r.grade === 'A+' || r.grade === 'A' ? 'badge-green' :
-                    r.grade === 'B+' || r.grade === 'B' ? 'badge-blue' :
-                    r.grade === 'C' || r.grade === 'D' ? 'badge-amber' :
-                    r.grade === 'F' ? 'badge-red' : 'badge-slate')
-                }>{r.grade}</span>
-              </td>
-              <td>
-                {r.marks.absent ? <span className="badge-slate">Absent</span> :
-                  r.passed ? <span className="badge-green">Pass</span> :
-                  <span className="badge-red">Fail</span>}
+                {r.marks.absent ? <span className="rc-pill rc-pill-slate">Absent</span> :
+                  r.passed ? <span className="rc-pill rc-pill-green">Pass</span> :
+                  <span className="rc-pill rc-pill-red">Fail</span>}
               </td>
             </tr>
           ))}
-          <tr className="bg-slate-50 font-semibold">
-            <td>Total</td>
-            <td className="font-mono">{report.totalMarks}</td>
-            <td className="font-mono">—</td>
-            <td className="font-mono">{report.obtainedMarks}</td>
-            <td className="font-mono">{report.percentage}%</td>
+          <tr className="rc-totalrow">
+            <td className="rc-strong">Total</td>
+            <td className="rc-num rc-strong">{report.totalMarks}</td>
+            <td className="rc-num">—</td>
+            <td className="rc-num rc-strong">{report.obtainedMarks}</td>
+            <td className="rc-num rc-strong">{report.percentage}%</td>
+            <td><span className={'rc-pill rc-pill-' + (report.overallGrade === 'A+' || report.overallGrade === 'A' ? 'green' : report.overallGrade === 'B+' || report.overallGrade === 'B' ? 'blue' : report.overallGrade === 'C' || report.overallGrade === 'D' ? 'amber' : 'red')}>{report.overallGrade}</span></td>
             <td>
-              <span className={
-                'badge ' +
-                (report.overallGrade === 'A+' || report.overallGrade === 'A' ? 'badge-green' :
-                  report.overallGrade === 'B+' || report.overallGrade === 'B' ? 'badge-blue' :
-                  report.overallGrade === 'C' || report.overallGrade === 'D' ? 'badge-amber' :
-                  report.overallGrade === 'F' ? 'badge-red' : 'badge-slate')
-              }>{report.overallGrade}</span>
-            </td>
-            <td>
-              {report.failedCount === 0 && report.absentCount === 0 ? <span className="badge-green">Pass</span> :
-                report.absentCount > 0 ? <span className="badge-amber">Partial</span> :
-                <span className="badge-red">Fail</span>}
+              {report.failedCount === 0 && report.absentCount === 0 ? <span className="rc-pill rc-pill-green">Pass</span> :
+                report.absentCount > 0 ? <span className="rc-pill rc-pill-amber">Partial</span> :
+                <span className="rc-pill rc-pill-red">Fail</span>}
             </td>
           </tr>
         </tbody>
       </table>
 
-      {/* Attendance + Remarks */}
-      <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
-        <div className="rounded border border-slate-200 p-2">
-          <div className="text-[10px] uppercase text-slate-500">Attendance (last 30 days)</div>
-          <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs mt-1">
+      {/* Stats row: class comparison */}
+      <div className="rc-compgrid">
+        <MiniCard label="Class Highest" value={`${report.highest}%`} />
+        <MiniCard label="Class Lowest" value={`${report.lowest}%`} />
+        <MiniCard label="Subjects Passed" value={`${report.passedCount} / ${report.passedCount + report.failedCount}`} />
+        <MiniCard label="Absent in" value={`${report.absentCount} subj.`} />
+      </div>
+
+      {/* Attendance + remarks */}
+      <div className="rc-lowergrid">
+        <div className="rc-cardbox">
+          <div className="rc-cardbox-title">Attendance (last 30 days)</div>
+          <div className="rc-attgrid">
             <span>Total: <b>{report.attendance.total}</b></span>
             <span className="text-emerald-700">Present: <b>{report.attendance.present}</b></span>
             <span className="text-rose-700">Absent: <b>{report.attendance.absent}</b></span>
             <span className="text-amber-700">Late: <b>{report.attendance.late}</b></span>
             <span className="text-violet-700">Leave: <b>{report.attendance.leave}</b></span>
-            <span className="text-sky-700">Half Day: <b>{report.attendance.halfDay}</b></span>
-            <span className="text-slate-700">%: <b>{report.attendance.pct}%</b></span>
+            <span className="text-sky-700">Half-day: <b>{report.attendance.halfDay}</b></span>
+            <span className="rc-attpct">%: <b>{report.attendance.pct}%</b></span>
           </div>
         </div>
-        <div className="rounded border border-slate-200 p-2">
-          <div className="text-[10px] uppercase text-slate-500">Class Teacher Remarks</div>
-          <div className="text-xs mt-1 text-slate-600">
+        <div className="rc-cardbox">
+          <div className="rc-cardbox-title">Class Teacher Remarks</div>
+          <div className="rc-remarks">
             {report.percentage >= 75 && report.attendance.pct >= 90
               ? 'Outstanding performance. Keep up the excellent work!'
               : report.percentage >= 60
@@ -402,41 +471,48 @@ function ReportCardView({ student, exam, report, db }: { student: Student; exam:
       </div>
 
       {/* Result line */}
-      <div className="mt-3 rounded border-2 border-slate-300 p-2 text-center text-sm">
-        <span className="text-[10px] uppercase text-slate-500 mr-2">Result:</span>
-        {report.failedCount === 0 && report.absentCount === 0 ? (
-          <b className="text-emerald-700">PROMOTED · {report.overallGrade} · {report.percentage}%</b>
-        ) : report.absentCount > 0 ? (
-          <b className="text-amber-700">PARTIAL · {report.absentCount} subject(s) absent</b>
-        ) : (
-          <b className="text-rose-700">NEEDS IMPROVEMENT · {report.failedCount} subject(s) failed</b>
-        )}
+      <div className="rc-resultbar">
+        <span className="rc-resultbar-label">Result:</span>
+        <b style={{ color: resultLine.color }}>{resultLine.text}</b>
+        <span className="rc-resultbar-pct">· {report.percentage}% · {report.overallGrade}</span>
       </div>
 
       {/* Signatures */}
       <div className="rc-signatures">
-        <div>
-          <div className="rc-sig-line">Class Teacher</div>
-        </div>
-        <div>
-          <div className="rc-sig-line">Examination In-charge</div>
-        </div>
-        <div>
-          <div className="rc-sig-line">Principal</div>
-        </div>
-        <div>
-          <div className="rc-sig-line">Parent / Guardian</div>
-        </div>
+        <div><div className="rc-sig-line">Class Teacher</div></div>
+        <div><div className="rc-sig-line">Examination In-charge</div></div>
+        <div><div className="rc-sig-line">Principal</div></div>
+        <div><div className="rc-sig-line">Parent / Guardian</div></div>
       </div>
+
+      <div className="rc-footer">Generated by Navy Children School ERP · {formatDate(generated, db.settings.dateFormat)}</div>
     </div>
   )
 }
 
-function KV({ k, v }: { k: string; v: string }) {
+function KV({ k, v, big, mono }: { k: string; v: string; big?: boolean; mono?: boolean }) {
   return (
     <div>
-      <div className="text-[10px] uppercase text-slate-500">{k}</div>
-      <div className="font-medium">{v}</div>
+      <div className="rc-kv-k">{k}</div>
+      <div className={'rc-kv-v ' + (big ? 'rc-kv-v-lg ' : '') + (mono ? 'rc-kv-mono ' : '')}>{v}</div>
+    </div>
+  )
+}
+
+function QuickStat({ label, value, accent }: { label: string; value: string; accent: string }) {
+  return (
+    <div className="rc-qs">
+      <div className="rc-qs-label">{label}</div>
+      <div className="rc-qs-value" style={{ color: accent }}>{value}</div>
+    </div>
+  )
+}
+
+function MiniCard({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rc-mini">
+      <div className="rc-mini-label">{label}</div>
+      <div className="rc-mini-value">{value}</div>
     </div>
   )
 }

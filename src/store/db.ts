@@ -107,8 +107,11 @@ function migrate(s: DB): DB {
   //   New tables `leaves` and `refunds` (default empty).
   if (out.leaves == null) out.leaves = []
   if (out.refunds == null) out.refunds = []
-  if (!out.meta.version || out.meta.version < 8) {
-    out.meta = { ...out.meta, version: 8 }
+
+  // v8 → v9: Staff Attendance (separate table from student attendance).
+  if (out.staffAttendance == null) out.staffAttendance = []
+  if (!out.meta.version || out.meta.version < 9) {
+    out.meta = { ...out.meta, version: 9 }
   }
   return out
 }

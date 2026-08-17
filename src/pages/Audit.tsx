@@ -13,7 +13,7 @@ const ENTITIES = [
   'student', 'staff', 'class', 'section', 'session',
   'department', 'designation',
   'subject', 'class_subject', 'timetable', 'room', 'syllabus',
-  'homework', 'attendance', 'examination', 'exam_subject_config', 'mark',
+  'homework', 'attendance', 'staff_attendance', 'examination', 'exam_subject_config', 'mark',
   'fee_head', 'fee_structure', 'fee_assignment', 'fee_ledger',
   'fee_payment', 'fee_discount', 'enquiry', 'lead',
   'leave', 'refund',
