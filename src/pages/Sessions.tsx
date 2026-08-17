@@ -144,10 +144,33 @@ export default function SessionsPage() {
       classes: db.classes.filter((c) => c.sessionId === del.id).length,
       sections: db.sections.filter((s) => s.sessionId === del.id).length,
       students: db.students.filter((s) => s.sessionId === del.id).length,
+      subjects: db.subjects.filter((x) => x.sessionId === del.id).length,
+      classSubjects: db.classSubjects.filter((x) => x.sessionId === del.id).length,
+      periods: db.periods.filter((x) => x.sessionId === del.id).length,
+      workingDays: db.workingDays.filter((x) => x.sessionId === del.id).length,
+      rooms: db.rooms.filter((x) => x.sessionId === del.id).length,
+      timetable: db.timetable.filter((x) => x.sessionId === del.id).length,
+      syllabus: db.syllabus.filter((x) => x.sessionId === del.id).length,
+      homework: db.homework.filter((x) => x.sessionId === del.id).length,
+      attendance: db.attendance.filter((x) => x.sessionId === del.id).length,
+      examinations: db.examinations.filter((x) => x.sessionId === del.id).length,
+      examSubjectConfigs: db.examSubjectConfigs.filter((x) =>
+        db.examinations.some((e) => e.id === x.examId && e.sessionId === del.id),
+      ).length,
+      marks: db.marks.filter((x) => x.examId && db.examinations.some((e) => e.id === x.examId && e.sessionId === del.id)).length,
+      feeStructures: db.feeStructures.filter((x) => x.sessionId === del.id).length,
+      feeAssignments: db.feeAssignments.filter((x) => x.sessionId === del.id).length,
+      feeLedger: db.feeLedger.filter((x) => x.sessionId === del.id).length,
+      feePayments: db.feePayments.filter((x) => x.sessionId === del.id).length,
+      feeDiscounts: db.feeDiscounts.filter((x) => x.sessionId === del.id).length,
+      enquiries: db.enquiries.filter((x) => x.sessionId === del.id).length,
     }
-    if (used.classes || used.sections || used.students) {
+    const blocking = Object.entries(used)
+      .filter(([, n]) => n > 0)
+      .map(([k, n]) => `${n} ${k.replace(/([A-Z])/g, ' $1').toLowerCase()}`)
+    if (blocking.length > 0) {
       toast.push(
-        `Cannot delete — session is used by ${used.classes} classes, ${used.sections} sections, ${used.students} students.`,
+        `Cannot delete — session is used by: ${blocking.slice(0, 6).join(', ')}${blocking.length > 6 ? `, +${blocking.length - 6} more` : ''}.`,
         'error',
       )
       return

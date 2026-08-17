@@ -4,6 +4,7 @@ import { Layout } from '@/components/Layout'
 import { Icon } from '@/components/Icons'
 import { useDB, useActiveSession, useAuth } from '@/store/useDB'
 import { fullName, formatDate } from '@/utils/format'
+import type { DayOfWeek } from '@/types'
 
 export default function DashboardPage() {
   const db = useDB()
@@ -96,6 +97,65 @@ export default function DashboardPage() {
     return set.size
   }, [sessionLedger])
 
+  // Academics metrics
+  const sessionSubjects = useMemo(
+    () => (active ? db.subjects.filter((s) => s.sessionId === active.id) : []),
+    [db.subjects, active],
+  )
+  const sessionClassSubjects = useMemo(
+    () => (active ? db.classSubjects.filter((c) => c.sessionId === active.id) : []),
+    [db.classSubjects, active],
+  )
+  const sessionExams = useMemo(
+    () => (active ? db.examinations.filter((e) => e.sessionId === active.id) : []),
+    [db.examinations, active],
+  )
+  const sessionTimetable = useMemo(
+    () => (active ? db.timetable.filter((t) => t.sessionId === active.id) : []),
+    [db.timetable, active],
+  )
+  const sessionRooms = useMemo(
+    () => (active ? db.rooms.filter((r) => r.sessionId === active.id) : []),
+    [db.rooms, active],
+  )
+  const sessionPeriods = useMemo(
+    () => (active ? db.periods.filter((p) => p.sessionId === active.id && p.isActive) : []),
+    [db.periods, active],
+  )
+  const sessionHomework = useMemo(
+    () => (active ? db.homework.filter((h) => h.sessionId === active.id) : []),
+    [db.homework, active],
+  )
+  const todaysAttendancePct = useMemo(() => {
+    const today = todayStr
+    const recs = db.attendance.filter((a) => a.date === today && a.sessionId === active?.id)
+    if (recs.length === 0) return 0
+    const present = recs.filter((a) => a.status === 'present' || a.status === 'half_day').length
+    return Math.round((present / recs.length) * 100)
+  }, [db.attendance, active, todayStr])
+  const todayMarked = useMemo(
+    () => (active ? db.attendance.filter((a) => a.date === todayStr && a.sessionId === active.id).length : 0),
+    [db.attendance, active, todayStr],
+  )
+  const upcomingExams = useMemo(
+    () => sessionExams.filter((e) => e.endDate >= todayStr && !e.published).length,
+    [sessionExams, todayStr],
+  )
+  const publishedResults = useMemo(
+    () => sessionExams.filter((e) => e.published).length,
+    [sessionExams],
+  )
+  const totalLeavesPending = useMemo(
+    () => db.leaves?.filter((l) => l.status === 'pending').length ?? 0,
+    [db.leaves],
+  )
+  const sessionWorkingDaysCount = (a: typeof active) => {
+    if (!a) return 0
+    const set = new Set<DayOfWeek>()
+    db.workingDays.filter((w) => w.sessionId === a.id && w.isWorking).forEach((w) => set.add(w.day))
+    return set.size
+  }
+
   return (
     <Layout title="Dashboard" subtitle={`Welcome, ${user?.name ?? ''} — ${active?.name ?? 'No active session'}`}>
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
@@ -165,6 +225,76 @@ export default function DashboardPage() {
           icon={<Icon.School />}
           onClick={() => navigate('/classes')}
           color="bg-rose-50 text-rose-700"
+        />
+      </div>
+
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+        <StatCard
+          label="Subjects"
+          value={sessionSubjects.length}
+          sub={`${sessionClassSubjects.length} class-mappings · ${sessionPeriods.length} periods`}
+          icon={<Icon.Book />}
+          onClick={() => navigate('/academics/subjects')}
+          color="bg-brand-50 text-brand-700"
+        />
+        <StatCard
+          label="Timetable"
+          value={sessionTimetable.length}
+          sub={`${sessionRooms.length} rooms · ${sessionWorkingDaysCount(active)} working days`}
+          icon={<Icon.Calendar />}
+          onClick={() => navigate('/academics/timetable')}
+          color="bg-amber-50 text-amber-700"
+        />
+        <StatCard
+          label="Today's Attendance"
+          value={todaysAttendancePct + '%'}
+          sub={`${todayMarked} record(s) marked`}
+          icon={<Icon.Check />}
+          onClick={() => navigate('/academics/attendance')}
+          color="bg-emerald-50 text-emerald-700"
+        />
+        <StatCard
+          label="Exams"
+          value={sessionExams.length}
+          sub={`${upcomingExams} upcoming · ${publishedResults} published`}
+          icon={<Icon.Audit />}
+          onClick={() => navigate('/academics/examinations')}
+          color="bg-sky-50 text-sky-700"
+        />
+      </div>
+
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+        <StatCard
+          label="Homework / Classwork"
+          value={sessionHomework.length}
+          sub={`this session`}
+          icon={<Icon.Edit />}
+          onClick={() => navigate('/academics/homework')}
+          color="bg-violet-50 text-violet-700"
+        />
+        <StatCard
+          label="Pending Leaves"
+          value={totalLeavesPending}
+          sub={totalLeavesPending > 0 ? 'awaiting review' : 'all clear'}
+          icon={<Icon.Session />}
+          onClick={() => navigate('/leaves')}
+          color={totalLeavesPending > 0 ? 'bg-rose-50 text-rose-700' : 'bg-slate-50 text-slate-700'}
+        />
+        <StatCard
+          label="Refunds"
+          value={db.refunds?.length ?? 0}
+          sub={`${db.refunds?.filter((r) => r.status === 'pending' || r.status === 'approved').length ?? 0} pending/approved`}
+          icon={<Icon.Export />}
+          onClick={() => navigate('/fees/refunds')}
+          color="bg-amber-50 text-amber-700"
+        />
+        <StatCard
+          label="Online Payments"
+          value={onlineCount.toString()}
+          sub={`via simulated gateway`}
+          icon={<Icon.Session />}
+          onClick={() => navigate('/fees/online')}
+          color="bg-violet-50 text-violet-700"
         />
       </div>
 

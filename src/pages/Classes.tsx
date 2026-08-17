@@ -170,10 +170,22 @@ export default function ClassesPage() {
     const usedBy = {
       sections: db.sections.filter((s) => s.classId === classDel.id).length,
       students: db.students.filter((s) => s.classId === classDel.id).length,
+      classSubjects: db.classSubjects.filter((x) => x.classId === classDel.id).length,
+      timetable: db.timetable.filter((t) => t.classId === classDel.id).length,
+      syllabus: db.syllabus.filter((x) => x.classId === classDel.id).length,
+      homework: db.homework.filter((h) => h.classId === classDel.id).length,
+      attendance: db.attendance.filter((a) => a.classId === classDel.id).length,
+      examSubjectConfigs: db.examSubjectConfigs.filter((c) => c.classId === classDel.id).length,
+      marks: db.marks.filter((m) => m.classId === classDel.id).length,
+      feeStructures: db.feeStructures.filter((fs) => fs.targetClassIds.includes(classDel.id)).length,
+      feeAssignments: db.feeAssignments.filter((a) => a.classId === classDel.id).length,
     }
-    if (usedBy.sections || usedBy.students) {
+    const blocking = Object.entries(usedBy)
+      .filter(([, n]) => n > 0)
+      .map(([k, n]) => `${n} ${k.replace(/([A-Z])/g, ' $1').toLowerCase()}`)
+    if (blocking.length > 0) {
       toast.push(
-        `Cannot delete — class has ${usedBy.sections} sections and ${usedBy.students} students. Remove them first or deactivate instead.`,
+        `Cannot delete — class is referenced by: ${blocking.join(', ')}. Remove them first or deactivate instead.`,
         'error',
       )
       return
@@ -311,12 +323,18 @@ export default function ClassesPage() {
     if (!secDel) return
     const studentsUsing = db.students.filter((s) => s.sectionId === secDel.id).length
     const timetableUsing = db.timetable.filter((t) => t.sectionId === secDel.id).length
-    if (studentsUsing || timetableUsing) {
-      const parts: string[] = []
-      if (studentsUsing) parts.push(`${studentsUsing} student(s)`)
-      if (timetableUsing) parts.push(`${timetableUsing} timetable slot(s)`)
+    const homeworkUsing = db.homework.filter((h) => h.sectionId === secDel.id).length
+    const attendanceUsing = db.attendance.filter((a) => a.sectionId === secDel.id).length
+    const feeAssignmentsUsing = db.feeAssignments.filter((a) => a.sectionId === secDel.id).length
+    const blocking: string[] = []
+    if (studentsUsing) blocking.push(`${studentsUsing} student(s)`)
+    if (timetableUsing) blocking.push(`${timetableUsing} timetable slot(s)`)
+    if (homeworkUsing) blocking.push(`${homeworkUsing} homework/classwork item(s)`)
+    if (attendanceUsing) blocking.push(`${attendanceUsing} attendance record(s)`)
+    if (feeAssignmentsUsing) blocking.push(`${feeAssignmentsUsing} fee assignment(s)`)
+    if (blocking.length > 0) {
       toast.push(
-        `Cannot delete — section is referenced by ${parts.join(' and ')}. Clear them first or deactivate instead.`,
+        `Cannot delete — section is referenced by ${blocking.join(', ')}. Clear them first or deactivate instead.`,
         'error',
       )
       return

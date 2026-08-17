@@ -81,7 +81,36 @@ export default function StaffProfilePage() {
 
   function handleDelete() {
     const before = staff!
-    store.setState((s: DB) => ({ ...s, staff: s.staff.filter((x) => x.id !== staff!.id) }))
+    const refs = {
+      classTeacher: db.classes.filter((c) => c.classTeacherId === staff!.id).length,
+      sectionTeacher: db.sections.filter((s) => s.classTeacherId === staff!.id).length,
+      timetable: db.timetable.filter((t) => t.teacherId === staff!.id).length,
+      homework: db.homework.filter((h) => h.teacherId === staff!.id).length,
+      marksEntered: db.marks.filter((m) => m.enteredBy === staff!.id).length,
+      attendanceMarked: db.attendance.filter((a) => a.markedBy === staff!.id).length,
+      feeCollector: db.feePayments.filter((p) => p.collectorId === staff!.id).length,
+    }
+    if (refs.classTeacher || refs.sectionTeacher || refs.timetable || refs.homework) {
+      const parts: string[] = []
+      if (refs.classTeacher) parts.push(`${refs.classTeacher} class(es) as class teacher`)
+      if (refs.sectionTeacher) parts.push(`${refs.sectionTeacher} section(s) as class teacher`)
+      if (refs.timetable) parts.push(`${refs.timetable} timetable slot(s)`)
+      if (refs.homework) parts.push(`${refs.homework} homework/classwork item(s)`)
+      toast.push(
+        `Cannot delete — staff is referenced by ${parts.join(', ')}. Reassign those first or change status to "terminated"/"retired" instead.`,
+        'error',
+      )
+      return
+    }
+    if (!confirm(
+      `Permanently delete ${staff!.employeeId}? ` +
+        `Audit-only references (${refs.marksEntered} mark(s) entered, ${refs.attendanceMarked} attendance record(s) marked, ${refs.feeCollector} payment(s) collected) ` +
+        `will be preserved (entries stay, but lose the "entered by" link). This cannot be undone.`,
+    )) return
+    store.setState((s: DB) => ({
+      ...s,
+      staff: s.staff.filter((x) => x.id !== staff!.id),
+    }))
     audit.log(
       {
         action: 'delete',

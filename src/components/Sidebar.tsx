@@ -45,6 +45,7 @@ const groups: { label: string; items: NavItem[] }[] = [
       { to: '/fees/assignments', label: 'Assignments', icon: <Icon.Class /> },
       { to: '/fees/generate', label: 'Generate Ledger', icon: <Icon.Refresh /> },
       { to: '/fees/online', label: 'Online Payment', icon: <Icon.Session /> },
+      { to: '/fees/refunds', label: 'Refunds', icon: <Icon.Export /> },
       { to: '/enquiries', label: 'Enquiry', icon: <Icon.User /> },
     ],
   },
@@ -60,6 +61,12 @@ const groups: { label: string; items: NavItem[] }[] = [
       { to: '/academics/examinations', label: 'Examinations', icon: <Icon.Audit /> },
       { to: '/academics/marks', label: 'Marks Entry', icon: <Icon.Edit /> },
       { to: '/academics/report-cards', label: 'Report Cards', icon: <Icon.Export /> },
+    ],
+  },
+  {
+    label: 'HR',
+    items: [
+      { to: '/leaves', label: 'Leaves', icon: <Icon.Session /> },
     ],
   },
   {
@@ -118,7 +125,7 @@ export function Sidebar() {
       </nav>
 
       <div className="px-4 py-3 border-t border-slate-800 text-[10px] text-slate-400">
-        v0.3 · Module 3 · Core + Student + Staff + Finance
+        v0.4 · Module 1+2+3+4 · Core + Student + Staff + Finance + Academics + Leaves + Refunds
       </div>
     </aside>
   )

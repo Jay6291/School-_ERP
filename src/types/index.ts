@@ -851,6 +851,94 @@ export interface DB {
   // v6+ — Dynamic Timetable
   rooms: Room[]
   workingDays: WorkingDayConfig[]
+  // v7+ — Leave Management & Refunds
+  leaves?: LeaveApplication[]
+  refunds?: FeeRefund[]
   audit: AuditLogEntry[]
+}
+
+// =====================================================
+// Module 4: Leave Management
+// =====================================================
+
+export type LeaveType =
+  | 'sick'
+  | 'casual'
+  | 'earned'
+  | 'maternity'
+  | 'paternity'
+  | 'unpaid'
+  | 'duty'
+  | 'other'
+
+export type LeaveStatus = 'pending' | 'approved' | 'rejected' | 'cancelled'
+export type LeaveApplicant = 'student' | 'staff'
+
+export interface LeaveApplication {
+  id: ID
+  applicantType: LeaveApplicant
+  /** studentId or staffId based on applicantType */
+  applicantId: ID
+  /** Applicant display name (cached for easy list rendering) */
+  applicantName: string
+  /** For students: className/sectionName cached */
+  className?: string
+  sectionName?: string
+  sessionId: ID
+  type: LeaveType
+  /** yyyy-mm-dd inclusive */
+  fromDate: string
+  /** yyyy-mm-dd inclusive */
+  toDate: string
+  /** Total working days requested (computed at submit time) */
+  totalDays: number
+  reason: string
+  status: LeaveStatus
+  /** Reviewer user id (approver/rejecter) */
+  reviewedBy?: ID
+  reviewedByName?: string
+  reviewedAt?: string
+  reviewerNote?: string
+  /** Optional document dataUrl (medical cert, etc.) */
+  attachmentName?: string
+  attachmentMime?: string
+  attachmentSize?: number
+  attachmentDataUrl?: string
+  createdAt: string
+  updatedAt: string
+  createdBy?: ID
+}
+
+// =====================================================
+// Module 4: Fee Refunds
+// =====================================================
+
+export type FeeRefundStatus = 'pending' | 'approved' | 'rejected' | 'processed'
+export type FeeRefundMethod = 'cash' | 'upi' | 'bank_transfer' | 'cheque' | 'dd'
+
+export interface FeeRefund {
+  id: ID
+  refundNo: string
+  sessionId: ID
+  studentId: ID
+  /** Original payment being refunded (optional: can be unlinked for general refund) */
+  paymentId?: ID
+  /** Ledger entries this refund applies to (informational; the actual money is refunded as a lump sum) */
+  ledgerEntryIds: ID[]
+  amount: number
+  reason: string
+  method: FeeRefundMethod
+  status: FeeRefundStatus
+  /** When status moved to approved/processed */
+  approvedBy?: ID
+  approvedByName?: string
+  approvedAt?: string
+  /** Reference / transaction id (bank txn, cheque no, etc.) */
+  reference?: string
+  processedOn?: string
+  notes?: string
+  createdAt: string
+  updatedAt: string
+  createdBy?: ID
 }
 

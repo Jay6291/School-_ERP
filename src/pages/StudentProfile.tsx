@@ -101,14 +101,47 @@ export default function StudentProfilePage() {
 
   function handleDelete() {
     const before = student!
-    store.setState((s: DB) => ({ ...s, students: s.students.filter((x) => x.id !== student!.id) }))
+    // Count related records to surface in the confirmation
+    const related = {
+      ledger: db.feeLedger.filter((l) => l.studentId === student!.id).length,
+      payments: db.feePayments.filter((p) => p.studentId === student!.id).length,
+      discounts: db.feeDiscounts.filter((d) => d.studentId === student!.id).length,
+      assignments: db.feeAssignments.filter((a) => a.studentId === student!.id).length,
+      attendance: db.attendance.filter((a) => a.studentId === student!.id).length,
+      marks: db.marks.filter((m) => m.studentId === student!.id).length,
+    }
+    if (related.payments > 0) {
+      toast.push(
+        `Cannot delete — ${related.payments} payment(s) recorded for this student. Refund / archive instead (or use a Transfer Certificate flow).`,
+        'error',
+      )
+      return
+    }
+    const hasLedger = related.ledger > 0
+    const hasMarks = related.marks > 0
+    const hasAttendance = related.attendance > 0
+    if (!confirm(
+      `Permanently delete ${student!.admissionNo}? Related records will also be removed: ` +
+        `${related.ledger} ledger entries, ${related.assignments} fee assignments, ` +
+        `${related.discounts} discount(s), ${related.attendance} attendance, ${related.marks} mark(s). ` +
+        `This cannot be undone.`,
+    )) return
+    store.setState((s: DB) => ({
+      ...s,
+      students: s.students.filter((x) => x.id !== student!.id),
+      feeLedger: hasLedger ? s.feeLedger.filter((l) => l.studentId !== student!.id) : s.feeLedger,
+      feeAssignments: related.assignments > 0 ? s.feeAssignments.filter((a) => a.studentId !== student!.id) : s.feeAssignments,
+      feeDiscounts: related.discounts > 0 ? s.feeDiscounts.filter((d) => d.studentId !== student!.id) : s.feeDiscounts,
+      attendance: hasAttendance ? s.attendance.filter((a) => a.studentId !== student!.id) : s.attendance,
+      marks: hasMarks ? s.marks.filter((m) => m.studentId !== student!.id) : s.marks,
+    }))
     audit.log(
       {
         action: 'delete',
         entity: 'student',
         entityId: student!.id,
         entityLabel: student!.admissionNo,
-        description: `Permanently deleted student ${student!.admissionNo}`,
+        description: `Permanently deleted student ${student!.admissionNo} (cascaded: ${related.ledger} ledger, ${related.assignments} assignments, ${related.discounts} discounts, ${related.attendance} attendance, ${related.marks} marks)`,
         before,
       },
       user,

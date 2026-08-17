@@ -102,6 +102,14 @@ function migrate(s: DB): DB {
     out.sections = out.sections.map((s: any) => ({ ...s, roomId: s.roomId ?? undefined }))
     out.meta = { ...out.meta, version: 7 }
   }
+
+  // v7 → v8: Leave Management & Refunds.
+  //   New tables `leaves` and `refunds` (default empty).
+  if (out.leaves == null) out.leaves = []
+  if (out.refunds == null) out.refunds = []
+  if (!out.meta.version || out.meta.version < 8) {
+    out.meta = { ...out.meta, version: 8 }
+  }
   return out
 }
 
