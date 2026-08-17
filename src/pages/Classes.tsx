@@ -31,6 +31,7 @@ interface SectionForm {
   active: boolean
   remarks: string
   classTeacherId: string
+  roomId: string
 }
 
 const emptyClass: ClassForm = { name: '', level: '', capacity: 30, active: true, remarks: '', classTeacherId: '' }
@@ -41,6 +42,7 @@ const emptySection = (firstClassId: string): SectionForm => ({
   active: true,
   remarks: '',
   classTeacherId: '',
+  roomId: '',
 })
 
 export default function ClassesPage() {
@@ -224,6 +226,7 @@ export default function ClassesPage() {
       active: sec.active,
       remarks: sec.remarks ?? '',
       classTeacherId: sec.classTeacherId ?? '',
+      roomId: sec.roomId ?? '',
     })
     setSecErr({})
     setSecOpen(true)
@@ -251,7 +254,11 @@ export default function ClassesPage() {
   function saveSection() {
     if (!active || !validateSection()) return
     const isEdit = !!secForm.id
-    const cleanForm = { ...secForm, classTeacherId: secForm.classTeacherId || undefined }
+    const cleanForm = {
+      ...secForm,
+      classTeacherId: secForm.classTeacherId || undefined,
+      roomId: secForm.roomId || undefined,
+    }
     if (isEdit) {
       store.setState((s: DB) => ({
         ...s,
@@ -302,9 +309,16 @@ export default function ClassesPage() {
 
   function deleteSection() {
     if (!secDel) return
-    const usedBy = db.students.filter((s) => s.sectionId === secDel.id).length
-    if (usedBy) {
-      toast.push(`Cannot delete — section has ${usedBy} students. Move or transfer them first.`, 'error')
+    const studentsUsing = db.students.filter((s) => s.sectionId === secDel.id).length
+    const timetableUsing = db.timetable.filter((t) => t.sectionId === secDel.id).length
+    if (studentsUsing || timetableUsing) {
+      const parts: string[] = []
+      if (studentsUsing) parts.push(`${studentsUsing} student(s)`)
+      if (timetableUsing) parts.push(`${timetableUsing} timetable slot(s)`)
+      toast.push(
+        `Cannot delete — section is referenced by ${parts.join(' and ')}. Clear them first or deactivate instead.`,
+        'error',
+      )
       return
     }
     store.setState((s: DB) => ({ ...s, sections: s.sections.filter((x) => x.id !== secDel.id) }))
@@ -377,6 +391,15 @@ export default function ClassesPage() {
         s.sessionId === active?.id,
     ).length
   }
+
+  // All active classrooms/rooms (filtered to the active session) for
+  // the Section form's Classroom dropdown.
+  const sessionRooms = useMemo(() => {
+    if (!active) return []
+    return db.rooms
+      .filter((r) => r.sessionId === active.id && r.active)
+      .sort((a, b) => a.name.localeCompare(b.name))
+  }, [db.rooms, active])
 
   return (
     <Layout
@@ -578,6 +601,29 @@ export default function ClassesPage() {
                     </div>
                   </div>
                 ),
+              },
+              {
+                key: 'room',
+                header: 'Classroom',
+                width: '180px',
+                render: (sec) => {
+                  if (!sec.roomId) {
+                    return <span className="text-xs text-slate-400">— No classroom —</span>
+                  }
+                  const room = db.rooms.find((r) => r.id === sec.roomId)
+                  if (!room) {
+                    return <span className="text-xs text-amber-700">Room missing</span>
+                  }
+                  return (
+                    <div>
+                      <div className="text-sm font-medium">📍 {room.name}</div>
+                      <div className="text-[10px] text-slate-500">
+                        {room.code ? `${room.code} · ` : ''}
+                        {room.type} · cap {room.capacity}
+                      </div>
+                    </div>
+                  )
+                },
               },
               {
                 key: 'teacher',
@@ -794,6 +840,22 @@ export default function ClassesPage() {
                     </option>
                   )
                 })}
+            </select>
+          </Field>
+          <Field label="Classroom" hint="Default room from the Room module" htmlFor="srm">
+            <select
+              id="srm"
+              className="input"
+              value={secForm.roomId}
+              onChange={(e) => setSecForm({ ...secForm, roomId: e.target.value })}
+              disabled={sessionRooms.length === 0}
+            >
+              <option value="">— No classroom —</option>
+              {sessionRooms.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.name} {r.code ? `(${r.code})` : ''} — {r.type} · cap {r.capacity}
+                </option>
+              ))}
             </select>
           </Field>
           <div className="md:col-span-2">

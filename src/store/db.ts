@@ -29,7 +29,79 @@ function migrate(s: DB): DB {
   if (!out.settings.leadPrefix) out.settings.leadPrefix = 'NCS-LEAD'
   if (!out.settings.lateFinePerDay) out.settings.lateFinePerDay = 5
   if (out.settings.lateFineGraceDays == null) out.settings.lateFineGraceDays = 7
-  if (!out.meta.version || out.meta.version < 3) out.meta = { ...out.meta, version: 3 }
+
+  // v3 → v4: Convert fee ledger to gross-amount convention.
+  //   Before v4, the seed and Generate Ledger mutated `entry.amount` to
+  //   be the NET amount (gross - discount) after applying a discount.
+  //   From v4 onward, `entry.amount` is the GROSS assigned fee and
+  //   `entry.discount` is tracked separately. Migration: restore
+  //   `amount = amount + discount` for every existing ledger entry so
+  //   the math (Net Payable = amount - discount + fine) holds.
+  if (out.feeLedger && (!out.meta.version || out.meta.version < 4)) {
+    out.feeLedger = out.feeLedger.map((l) => ({
+      ...l,
+      amount: (Number.isFinite(l.amount) ? l.amount : 0) +
+               (Number.isFinite(l.discount) ? l.discount : 0),
+    }))
+  }
+
+  // v4 → v5: Academics module — add subjects, classSubjects, periods,
+  // timetable, syllabus, homework, attendance, examinations,
+  // examSubjectConfigs, marks. These are new arrays (default empty).
+  if (!out.subjects) out.subjects = []
+  if (!out.classSubjects) out.classSubjects = []
+  if (!out.periods) out.periods = []
+  if (!out.timetable) out.timetable = []
+  if (!out.syllabus) out.syllabus = []
+  if (!out.homework) out.homework = []
+  if (!out.attendance) out.attendance = []
+  if (!out.examinations) out.examinations = []
+  if (!out.examSubjectConfigs) out.examSubjectConfigs = []
+  if (!out.marks) out.marks = []
+
+  // v5 → v6: Dynamic Timetable — add rooms, workingDays.
+  // Also upgrade existing Period records to v6 shape (add `type`,
+  // `displayOrder`, `isActive`; rename `isBreak`/`label` into `type`).
+  if (!out.rooms) out.rooms = []
+  if (!out.workingDays) out.workingDays = []
+  if (out.periods && (!out.meta.version || out.meta.version < 6)) {
+    out.periods = out.periods.map((p: any, idx: number) => {
+      // Map legacy isBreak=true to type='break' (or 'lunch' if name hints so)
+      let type: 'teaching' | 'break' | 'lunch' | 'activity' = 'teaching'
+      if (p.isBreak) {
+        const lbl = String(p.label || '').toLowerCase()
+        if (lbl.includes('lunch')) type = 'lunch'
+        else if (lbl.includes('activity') || lbl.includes('assembly')) type = 'activity'
+        else type = 'break'
+      }
+      return {
+        id: p.id,
+        sessionId: p.sessionId,
+        name: p.label || (type === 'teaching' ? `Period ${p.order ?? idx + 1}` : p.label || 'Break'),
+        order: p.order ?? idx + 1,
+        startTime: p.startTime,
+        endTime: p.endTime,
+        type,
+        displayOrder: p.displayOrder ?? p.order ?? idx + 1,
+        isActive: p.isActive ?? true,
+        label: p.label,
+      }
+    })
+  }
+
+  if (!out.meta.version || out.meta.version < 4) out.meta = { ...out.meta, version: 4 }
+  if (!out.meta.version || out.meta.version < 5) out.meta = { ...out.meta, version: 5 }
+  if (!out.meta.version || out.meta.version < 6) out.meta = { ...out.meta, version: 6 }
+
+  // v6 → v7: Section ↔ Classroom link.
+  //   Each Section now carries an optional `roomId` referencing the Room
+  //   module. Existing sections default to `roomId = undefined`, which the
+  //   UI shows as "— No classroom —" until assigned. The Section form gains
+  //   a Classroom dropdown sourced dynamically from `db.rooms`.
+  if (!out.meta.version || out.meta.version < 7) {
+    out.sections = out.sections.map((s: any) => ({ ...s, roomId: s.roomId ?? undefined }))
+    out.meta = { ...out.meta, version: 7 }
+  }
   return out
 }
 

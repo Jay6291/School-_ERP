@@ -9,6 +9,7 @@ import { fullName, formatDate, downloadCsv } from '@/utils/format'
 import type { DB, FeePayment, FeeLedgerEntry } from '@/types'
 import { uid, nowISO } from '@/utils/id'
 import { store } from '@/store/db'
+import { toINR, dueAmount, applyCollectPayment } from '@/utils/fee'
 
 type GatewayStatus = 'idle' | 'processing' | 'success' | 'failed'
 
@@ -36,10 +37,10 @@ export default function OnlinePaymentPage() {
       .filter((l) => l.studentId === student.id && l.sessionId === active.id)
       .filter((l) => l.status === 'due' || l.status === 'partial' || l.status === 'overdue')
       .sort((a, b) => a.dueDate.localeCompare(b.dueDate))
-    const total = ledger.reduce((s, l) => {
-      const net = l.amount - l.discount - l.concession + l.fine
-      return s + Math.max(0, net - l.paid)
-    }, 0)
+    const total = ledger.reduce(
+      (s, l) => s + dueAmount(l.amount, l.discount, l.concession, l.fine, l.paid),
+      0,
+    )
     return { total, ledger }
   }, [db.feeLedger, student, active])
 
@@ -56,12 +57,19 @@ export default function OnlinePaymentPage() {
       toast.push('Select a student first', 'error')
       return
     }
-    if (amount <= 0) {
+    const amt = toINR(amount)
+    if (amt <= 0) {
       toast.push('Enter a valid amount', 'error')
       return
     }
-    if (amount > studentOutstanding.total && studentOutstanding.total > 0) {
-      if (!confirm(`Amount ₹ ${amount.toLocaleString('en-IN')} is greater than outstanding ₹ ${studentOutstanding.total.toLocaleString('en-IN')}. Proceed as overpayment?`)) return
+    // Validation rule: Amount Received cannot be greater than Net Payable.
+    // For the online flow, Net Payable = Total Due (no collect-time discount/fine).
+    if (amt > studentOutstanding.total && studentOutstanding.total > 0) {
+      toast.push(
+        `Amount Received (₹ ${amt.toLocaleString('en-IN')}) cannot be greater than Total Due (₹ ${studentOutstanding.total.toLocaleString('en-IN')}).`,
+        'error',
+      )
+      return
     }
     setStatus('processing')
     setTxnRef('')
@@ -81,37 +89,37 @@ export default function OnlinePaymentPage() {
 
   function commitPayment() {
     if (!student || !active || status !== 'success' || !txnRef) return
+    const amt = toINR(amount)
+    if (amt <= 0) {
+      toast.push('Amount must be > 0', 'error')
+      return
+    }
+    // For the online flow, we treat the entered amount as a payment
+    // against the student's outstanding dues (no collect-time discount/fine
+    // is supported here — admin would use Collect Fee for that). The
+    // same `applyCollectPayment` helper does the safe allocation
+    // proportionally across the oldest due entries first.
+    const { updated, allocations, totalAllocated } = applyCollectPayment(
+      studentOutstanding.ledger,
+      0,
+      0,
+      amt,
+    )
+    if (totalAllocated <= 0) {
+      toast.push('No outstanding balance to pay.', 'error')
+      return
+    }
     const counter = db.feeReceiptCounter + 1
     const receiptNo = `${db.settings.feeReceiptPrefix}-${String(counter).padStart(5, '0')}`
     const paymentId = uid('fp')
-
-    // Auto-allocate to oldest dues first
-    const sortedLedger = [...studentOutstanding.ledger].sort((a, b) => a.dueDate.localeCompare(b.dueDate))
-    let remaining = amount
-    const allocations: { ledgerEntryId: string; amount: number }[] = []
-    for (const l of sortedLedger) {
-      if (remaining <= 0) break
-      const net = l.amount - l.discount - l.concession + l.fine
-      const left = Math.max(0, net - l.paid)
-      const alloc = Math.min(left, remaining)
-      if (alloc > 0) {
-        allocations.push({ ledgerEntryId: l.id, amount: alloc })
-        remaining -= alloc
-      }
-    }
-    if (remaining > 0) {
-      // overpayment — allocate to the first ledger entry as overpayment
-      const first = sortedLedger[0]
-      if (first) allocations.push({ ledgerEntryId: first.id, amount: remaining })
-    }
 
     const payment: FeePayment = {
       id: paymentId,
       receiptNo,
       sessionId: active.id,
       studentId: student.id,
-      amount,
-      mode: gateway === 'manual' ? 'bank_transfer' : gateway === 'payu' ? 'upi' : 'upi',
+      amount: totalAllocated,
+      mode: gateway === 'manual' ? 'bank_transfer' : 'upi',
       status: 'success',
       transactionId: txnRef,
       paidOn: new Date().toISOString().slice(0, 10),
@@ -124,25 +132,13 @@ export default function OnlinePaymentPage() {
       updatedAt: nowISO(),
     }
 
-    const updatedLedger = db.feeLedger.map((l) => {
-      const alloc = allocations.find((a) => a.ledgerEntryId === l.id)
-      if (!alloc) return l
-      const newPaid = l.paid + alloc.amount
-      const net = l.amount - l.discount - l.concession + l.fine
-      const status = newPaid >= net ? (newPaid > net ? 'overpaid' : 'paid') : 'partial'
-      return {
-        ...l,
-        paid: newPaid,
-        status: status as FeeLedgerEntry['status'],
-        paidOn: status === 'paid' || status === 'overpaid' ? new Date().toISOString().slice(0, 10) : l.paidOn,
-        updatedAt: nowISO(),
-      }
-    })
+    const updatedById = new Map(updated.map((u) => [u.id, u]))
+    const newLedger = db.feeLedger.map((l) => updatedById.get(l.id) ?? l)
 
     store.setState((s: DB) => ({
       ...s,
       feePayments: [...s.feePayments, payment],
-      feeLedger: updatedLedger,
+      feeLedger: newLedger,
       feeReceiptCounter: counter,
     }))
 
@@ -152,7 +148,7 @@ export default function OnlinePaymentPage() {
         entity: 'fee_payment',
         entityId: payment.id,
         entityLabel: receiptNo,
-        description: `Online payment ₹ ${amount.toLocaleString('en-IN')} from ${fullName(student)} via ${gateway} — ${receiptNo}`,
+        description: `Online payment ₹ ${totalAllocated.toLocaleString('en-IN')} from ${fullName(student)} via ${gateway} — ${receiptNo}`,
       },
       user,
     )

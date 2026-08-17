@@ -49,6 +49,11 @@ export interface Section {
   name: string
   capacity: number
   classTeacherId?: ID
+  /** Default classroom / room (from the Room module) for this section.
+   *  Pre-fills the room field on timetable entries, but does NOT bypass
+   *  the timetable room-conflict check — same room cannot be booked for
+   *  multiple classes in the same period. */
+  roomId?: ID
   active: boolean
   remarks?: string
   createdAt: string
@@ -561,6 +566,248 @@ export interface Lead {
   updatedAt: string
 }
 
+// =====================================================
+// Module 3: Academics
+//   Subjects, Timetable, Syllabus, Homework,
+//   Attendance, Examinations, Marks, Report Cards
+// =====================================================
+
+/** A subject taught at the school (e.g. Mathematics, English, Hindi) */
+export type SubjectType = 'core' | 'language' | 'elective' | 'co_curricular' | 'value_ed'
+
+export interface Subject {
+  id: ID
+  sessionId: ID
+  code: string // e.g. "MATH", "ENG"
+  name: string
+  type: SubjectType
+  /** Optional short description */
+  description?: string
+  /** Whether marks are recorded for this subject (false for activity/value-ed) */
+  countable: boolean
+  /** Maximum marks for the subject (used in marks entry) */
+  maxMarks: number
+  /** Passing marks (absolute) */
+  passMarks: number
+  active: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+/** A subject assigned to a specific class with an optional teacher */
+export interface ClassSubject {
+  id: ID
+  sessionId: ID
+  classId: ID
+  subjectId: ID
+  /** Teacher staff id (optional) */
+  teacherId?: ID
+  /** Number of periods per week */
+  periodsPerWeek: number
+  active: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+/** A single period slot in the school day */
+export type PeriodType = 'teaching' | 'break' | 'lunch' | 'activity'
+
+export interface Period {
+  id: ID
+  sessionId: ID
+  /** Display name, e.g. "Period 1", "Lunch", "Snack Break" */
+  name: string
+  /** Period order in the day (1, 2, 3, ...) */
+  order: number
+  /** "09:00" (24h) */
+  startTime: string
+  /** "09:45" (24h) */
+  endTime: string
+  /** Type of slot */
+  type: PeriodType
+  /** Display order in the day (re-orderable) */
+  displayOrder: number
+  /** Whether this slot is currently active in the timetable */
+  isActive: boolean
+  /** Optional label override (e.g. for activity) */
+  label?: string
+}
+
+/** A working-day toggle per session: which days the school runs */
+export interface WorkingDayConfig {
+  id: ID
+  sessionId: ID
+  day: DayOfWeek
+  isWorking: boolean
+}
+
+export type DayOfWeek = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun'
+
+/** A physical room / lab / area in the school */
+export type RoomType = 'classroom' | 'lab' | 'library' | 'sports' | 'auditorium' | 'other'
+
+export interface Room {
+  id: ID
+  sessionId: ID
+  code: string
+  name: string
+  type: RoomType
+  capacity: number
+  /** Building / floor / wing */
+  building?: string
+  active: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+/** A single timetable entry: a subject taught in a specific period for a class/section on a specific day */
+export interface TimetableEntry {
+  id: ID
+  sessionId: ID
+  classId: ID
+  sectionId: ID
+  day: DayOfWeek
+  periodId: ID
+  subjectId?: ID
+  teacherId?: ID
+  roomId?: ID
+  /** Free-text room fallback (legacy, for entries that pre-date the Room module) */
+  room?: string
+  notes?: string
+  createdAt: string
+  updatedAt: string
+}
+
+// ---------- Syllabus ----------
+
+export interface SyllabusChapter {
+  id: ID
+  subjectId: ID
+  sessionId: ID
+  /** Class this chapter is for (a chapter may be class-specific) */
+  classId: ID
+  /** Chapter / unit number (1, 2, 3, ...) */
+  order: number
+  title: string
+  description?: string
+  /** Topics inside the chapter */
+  topics: SyllabusTopic[]
+  /** 0-100, % of chapter completed */
+  progressPercent: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface SyllabusTopic {
+  id: ID
+  title: string
+  completed: boolean
+}
+
+// ---------- Homework & Classwork ----------
+
+export type HomeworkType = 'homework' | 'classwork' | 'assignment' | 'project'
+
+export interface Homework {
+  id: ID
+  sessionId: ID
+  classId: ID
+  sectionId?: ID // optional — if set, only this section gets it
+  subjectId: ID
+  teacherId?: ID
+  type: HomeworkType
+  title: string
+  description: string
+  /** yyyy-mm-dd */
+  assignedDate: string
+  /** yyyy-mm-dd */
+  dueDate: string
+  /** Optional file or link */
+  attachmentUrl?: string
+  createdAt: string
+  updatedAt: string
+}
+
+// ---------- Attendance ----------
+
+export type AttendanceStatus = 'present' | 'absent' | 'late' | 'leave' | 'half_day'
+
+export interface AttendanceRecord {
+  id: ID
+  sessionId: ID
+  classId: ID
+  sectionId: ID
+  /** yyyy-mm-dd */
+  date: string
+  studentId: ID
+  status: AttendanceStatus
+  /** Minutes late (only when status === 'late') */
+  lateMinutes?: number
+  remark?: string
+  markedBy?: ID // staff id
+  createdAt: string
+  updatedAt: string
+}
+
+// ---------- Examinations ----------
+
+export type ExamType = 'unit_test' | 'mid_term' | 'final' | 'annual' | 'practical' | 'oral' | 'mock'
+
+export interface Examination {
+  id: ID
+  sessionId: ID
+  name: string // e.g. "Mid Term 2026"
+  type: ExamType
+  /** First day of exam window yyyy-mm-dd */
+  startDate: string
+  /** Last day of exam window yyyy-mm-dd */
+  endDate: string
+  /** Class ids this exam applies to (empty = applies to all) */
+  classIds: ID[]
+  /** Optional remarks (e.g. syllabus) */
+  remarks?: string
+  /** If true, marks are locked and cannot be edited */
+  published: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+/** Subject-level exam config (max marks per exam per subject per class) */
+export interface ExamSubjectConfig {
+  id: ID
+  examId: ID
+  subjectId: ID
+  classId: ID
+  /** Maximum marks for this exam for this subject in this class */
+  maxMarks: number
+  /** Passing marks for this exam for this subject in this class */
+  passMarks: number
+  /** Date the exam is held yyyy-mm-dd */
+  examDate: string
+  /** Optional start time "HH:MM" */
+  startTime?: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface Mark {
+  id: ID
+  examId: ID
+  examSubjectConfigId: ID
+  studentId: ID
+  subjectId: ID
+  classId: ID
+  /** Marks obtained (always 0..maxMarks) */
+  marksObtained: number
+  /** Whether student was absent (true → marksObtained ignored) */
+  absent: boolean
+  /** Optional remark (grace marks, etc.) */
+  remark?: string
+  enteredBy?: ID
+  createdAt: string
+  updatedAt: string
+}
+
 // ---------- Database shape ----------
 
 export interface DB {
@@ -590,5 +837,20 @@ export interface DB {
   leadCounter: number
   enquiries: Enquiry[]
   leads: Lead[]
+  // Academics (v5+)
+  subjects: Subject[]
+  classSubjects: ClassSubject[]
+  periods: Period[]
+  timetable: TimetableEntry[]
+  syllabus: SyllabusChapter[]
+  homework: Homework[]
+  attendance: AttendanceRecord[]
+  examinations: Examination[]
+  examSubjectConfigs: ExamSubjectConfig[]
+  marks: Mark[]
+  // v6+ — Dynamic Timetable
+  rooms: Room[]
+  workingDays: WorkingDayConfig[]
   audit: AuditLogEntry[]
 }
+

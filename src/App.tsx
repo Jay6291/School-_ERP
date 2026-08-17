@@ -26,6 +26,15 @@ const FeeLedger = lazy(() => import('@/pages/FeeLedger'))
 const FeeReports = lazy(() => import('@/pages/FeeReports'))
 const Enquiries = lazy(() => import('@/pages/Enquiries'))
 const OnlinePayment = lazy(() => import('@/pages/OnlinePayment'))
+const Subjects = lazy(() => import('@/pages/Subjects'))
+const Timetable = lazy(() => import('@/pages/Timetable'))
+const Syllabus = lazy(() => import('@/pages/Syllabus'))
+const Homework = lazy(() => import('@/pages/Homework'))
+const Attendance = lazy(() => import('@/pages/Attendance'))
+const Examinations = lazy(() => import('@/pages/Examinations'))
+const Marks = lazy(() => import('@/pages/Marks'))
+const ReportCards = lazy(() => import('@/pages/ReportCards'))
+const Rooms = lazy(() => import('@/pages/Rooms'))
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const { user } = useAuth()
@@ -85,6 +94,15 @@ export default function App() {
             <Route path="/fees/reports" element={<RequireAuth><FeeReports /></RequireAuth>} />
             <Route path="/fees/online" element={<RequireAuth><OnlinePayment /></RequireAuth>} />
             <Route path="/enquiries" element={<RequireAuth><Enquiries /></RequireAuth>} />
+            <Route path="/academics/subjects" element={<RequireAuth><Subjects /></RequireAuth>} />
+            <Route path="/academics/timetable" element={<RequireAuth><Timetable /></RequireAuth>} />
+            <Route path="/academics/syllabus" element={<RequireAuth><Syllabus /></RequireAuth>} />
+            <Route path="/academics/homework" element={<RequireAuth><Homework /></RequireAuth>} />
+            <Route path="/academics/attendance" element={<RequireAuth><Attendance /></RequireAuth>} />
+            <Route path="/academics/examinations" element={<RequireAuth><Examinations /></RequireAuth>} />
+            <Route path="/academics/marks" element={<RequireAuth><Marks /></RequireAuth>} />
+            <Route path="/academics/report-cards" element={<RequireAuth><ReportCards /></RequireAuth>} />
+            <Route path="/academics/rooms" element={<RequireAuth><Rooms /></RequireAuth>} />
             <Route path="*" element={<NotFound />} />
           </Routes>
         </Suspense>

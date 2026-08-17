@@ -43,8 +43,23 @@ const groups: { label: string; items: NavItem[] }[] = [
       { to: '/fees/heads', label: 'Fee Heads', icon: <Icon.Book /> },
       { to: '/fees/structures', label: 'Fee Structures', icon: <Icon.Book /> },
       { to: '/fees/assignments', label: 'Assignments', icon: <Icon.Class /> },
+      { to: '/fees/generate', label: 'Generate Ledger', icon: <Icon.Refresh /> },
       { to: '/fees/online', label: 'Online Payment', icon: <Icon.Session /> },
       { to: '/enquiries', label: 'Enquiry', icon: <Icon.User /> },
+    ],
+  },
+  {
+    label: 'Academics',
+    items: [
+      { to: '/academics/subjects', label: 'Subjects', icon: <Icon.Book /> },
+      { to: '/academics/timetable', label: 'Timetable', icon: <Icon.Calendar /> },
+      { to: '/academics/rooms', label: 'Rooms', icon: <Icon.Class /> },
+      { to: '/academics/syllabus', label: 'Syllabus', icon: <Icon.Book /> },
+      { to: '/academics/homework', label: 'Homework', icon: <Icon.Edit /> },
+      { to: '/academics/attendance', label: 'Attendance', icon: <Icon.Check /> },
+      { to: '/academics/examinations', label: 'Examinations', icon: <Icon.Audit /> },
+      { to: '/academics/marks', label: 'Marks Entry', icon: <Icon.Edit /> },
+      { to: '/academics/report-cards', label: 'Report Cards', icon: <Icon.Export /> },
     ],
   },
   {

@@ -6,6 +6,7 @@ import { DataTable } from '@/components/DataTable'
 import { useDB, useActiveSession, useAuth, useAudit } from '@/store/useDB'
 import { useToast } from '@/components/Toast'
 import { Field, FormSection, Checkbox } from '@/components/Field'
+import { AssignFeeModal } from '@/components/AssignFeeModal'
 import { uid, nowISO } from '@/utils/id'
 import { store } from '@/store/db'
 import type { FeeAssignment, FeeAssignmentScope, DB } from '@/types'
@@ -46,6 +47,8 @@ export default function FeeAssignmentsPage() {
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [del, setDel] = useState<FeeAssignment | null>(null)
   const [filterScope, setFilterScope] = useState<FeeAssignmentScope | ''>('')
+  const [quickAssignStudent, setQuickAssignStudent] = useState<string | null>(null)
+  const [pickerOpen, setPickerOpen] = useState(false)
 
   const sessionClasses = useMemo(
     () => (active ? db.classes.filter((c) => c.sessionId === active.id).sort((a, b) => a.order - b.order) : []),
@@ -173,9 +176,25 @@ export default function FeeAssignmentsPage() {
       title="Fee Assignments"
       subtitle="Link a fee structure to a class, section or individual student for the active session."
       actions={
-        <button className="btn-primary" onClick={openCreate} disabled={!active}>
-          <Icon.Plus /> New Assignment
-        </button>
+        <div className="flex gap-2 flex-wrap">
+          <button
+            className="btn-secondary"
+            onClick={() => {
+              if (activeStudents.length === 0) {
+                toast.push('No active students in this session.', 'error')
+                return
+              }
+              setPickerOpen(true)
+            }}
+            disabled={!active || activeStudents.length === 0}
+            title="Assign a single fee head directly to one student (creates a ledger entry immediately)"
+          >
+            <Icon.Plus /> Quick Assign
+          </button>
+          <button className="btn-primary" onClick={openCreate} disabled={!active}>
+            <Icon.Plus /> New Assignment
+          </button>
+        </div>
       }
     >
       <div className="card mb-4 card-pad">
@@ -330,6 +349,70 @@ export default function FeeAssignmentsPage() {
         danger
         confirmText="Remove"
       />
+
+      {/* Quick assign: pick student first, then open AssignFeeModal */}
+      <Modal
+        open={pickerOpen}
+        onClose={() => {
+          setPickerOpen(false)
+          setQuickAssignStudent(null)
+        }}
+        title="Quick Assign — pick a student"
+        description="Pick a student to assign a fee head directly. The next dialog will let you pick the session, month and fee heads."
+        size="md"
+        footer={
+          <>
+            <button
+              className="btn-secondary"
+              onClick={() => {
+                setPickerOpen(false)
+                setQuickAssignStudent(null)
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              className="btn-primary"
+              onClick={() => {
+                if (!quickAssignStudent) {
+                  toast.push('Please select a student first.', 'error')
+                  return
+                }
+                setPickerOpen(false)
+              }}
+              disabled={!quickAssignStudent}
+            >
+              Continue
+            </button>
+          </>
+        }
+      >
+        <Field label="Student" htmlFor="qa-stu">
+          <select
+            id="qa-stu"
+            className="input"
+            value={quickAssignStudent ?? ''}
+            onChange={(e) => setQuickAssignStudent(e.target.value || null)}
+          >
+            <option value="">Select a student…</option>
+            {activeStudents.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.admissionNo} — {fullName(s)}
+              </option>
+            ))}
+          </select>
+        </Field>
+      </Modal>
+
+      {quickAssignStudent && (
+        <AssignFeeModal
+          open={!!quickAssignStudent}
+          onClose={() => {
+            setQuickAssignStudent(null)
+          }}
+          studentId={quickAssignStudent}
+        />
+      )}
     </Layout>
   )
 }

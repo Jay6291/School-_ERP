@@ -1,4 +1,4 @@
-import type { DB, SchoolClass, Section, Staff } from '@/types'
+import type { DB, SchoolClass, Section, Staff, DayOfWeek } from '@/types'
 import { uid } from '@/utils/id'
 
 /**
@@ -519,7 +519,11 @@ export function buildSeed(): DB {
     }
   })
 
-  // Apply discounts to ledger (10% on Tuition)
+  // Apply discounts to ledger (10% on Tuition).
+  // Convention (v4+): `entry.amount` is the GROSS assigned fee, and
+  // `entry.discount` is the discount applied. We only set `discount`,
+  // we do NOT mutate `amount` — that would make `amount` the net
+  // and double-count the discount later.
   feeLedger.forEach((entry) => {
     const discount = feeDiscounts.find(
       (d) => d.studentId === entry.studentId && (d.feeHeadId == null || d.feeHeadId === entry.feeHeadId),
@@ -528,7 +532,6 @@ export function buildSeed(): DB {
       const head = feeHeads.find((h) => h.id === entry.feeHeadId)
       if (head?.code === 'TUI') {
         entry.discount = Math.round((entry.amount * discount.percent) / 100)
-        entry.amount = entry.amount - entry.discount
       }
     }
   })
@@ -658,8 +661,319 @@ export function buildSeed(): DB {
     }
   })
 
+  // ============================================================
+  // ACADEMICS SEED (v5)
+  // ============================================================
+
+  // Subjects (per session)
+  const subjectDefs = [
+    { code: 'ENG', name: 'English', type: 'core' as const, maxMarks: 100, passMarks: 35, periods: 6 },
+    { code: 'MATH', name: 'Mathematics', type: 'core' as const, maxMarks: 100, passMarks: 35, periods: 6 },
+    { code: 'HIN', name: 'Hindi', type: 'language' as const, maxMarks: 100, passMarks: 35, periods: 5 },
+    { code: 'SCI', name: 'Science', type: 'core' as const, maxMarks: 100, passMarks: 35, periods: 5 },
+    { code: 'SST', name: 'Social Studies', type: 'core' as const, maxMarks: 100, passMarks: 35, periods: 5 },
+    { code: 'CS', name: 'Computer Science', type: 'elective' as const, maxMarks: 100, passMarks: 35, periods: 3 },
+    { code: 'PE', name: 'Physical Education', type: 'co_curricular' as const, maxMarks: 50, passMarks: 18, periods: 2, countable: false },
+    { code: 'ART', name: 'Art & Craft', type: 'co_curricular' as const, maxMarks: 50, passMarks: 18, periods: 2, countable: false },
+    { code: 'MOR', name: 'Moral Science', type: 'value_ed' as const, maxMarks: 50, passMarks: 18, periods: 2, countable: false },
+  ]
+  const subjects = subjectDefs.map((s) => ({
+    id: uid('sub'),
+    sessionId: sessionB.id,
+    code: s.code,
+    name: s.name,
+    type: s.type,
+    description: `${s.name} for classes 1-12`,
+    countable: s.countable ?? true,
+    maxMarks: s.maxMarks,
+    passMarks: s.passMarks,
+    active: true,
+    createdAt: iso(now),
+    updatedAt: iso(now),
+  }))
+  const sub = (code: string) => subjects.find((s) => s.code === code)!
+
+  // Class-subject mapping: core + language for all classes; CS for 6-12; PE/ART/MOR for all
+  const classSubjects: any[] = []
+  classes.forEach((c) => {
+    subjects.forEach((s) => {
+      // skip CS for primary (<= class 5 by name)
+      if (s.code === 'CS' && ['Pre-Nursery', 'Nursery', 'LKG', 'UKG', '1', '2', '3', '4', '5'].includes(c.name)) return
+      classSubjects.push({
+        id: uid('cs'),
+        sessionId: sessionB.id,
+        classId: c.id,
+        subjectId: s.id,
+        teacherId: teachingStaff[classes.indexOf(c) % teachingStaff.length]?.id,
+        periodsPerWeek: subjectDefs.find((d) => d.code === s.code)!.periods,
+        active: true,
+        createdAt: iso(now),
+        updatedAt: iso(now),
+      })
+    })
+  })
+
+  // Periods (school day: 8 teaching + 1 snack break + 1 lunch)
+  const periodDefs = [
+    { order: 1, name: 'Period 1', start: '08:00', end: '08:40', type: 'teaching' as const },
+    { order: 2, name: 'Period 2', start: '08:40', end: '09:20', type: 'teaching' as const },
+    { order: 3, name: 'Period 3', start: '09:20', end: '10:00', type: 'teaching' as const },
+    { order: 4, name: 'Snack Break', start: '10:00', end: '10:15', type: 'break' as const, label: 'Snack Break' },
+    { order: 5, name: 'Period 4', start: '10:15', end: '10:55', type: 'teaching' as const },
+    { order: 6, name: 'Period 5', start: '10:55', end: '11:35', type: 'teaching' as const },
+    { order: 7, name: 'Period 6', start: '11:35', end: '12:15', type: 'teaching' as const },
+    { order: 8, name: 'Lunch', start: '12:15', end: '13:00', type: 'lunch' as const, label: 'Lunch' },
+    { order: 9, name: 'Period 7', start: '13:00', end: '13:40', type: 'teaching' as const },
+    { order: 10, name: 'Period 8', start: '13:40', end: '14:20', type: 'teaching' as const },
+  ]
+  const periods = periodDefs.map((p, idx) => ({
+    id: uid('per'),
+    sessionId: sessionB.id,
+    name: p.name,
+    order: p.order,
+    startTime: p.start,
+    endTime: p.end,
+    type: p.type,
+    displayOrder: idx + 1,
+    isActive: true,
+    label: p.label,
+  }))
+
+  // Working days (Mon–Sat working, Sun off)
+  const workingDays = (['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const).map((d) => ({
+    id: uid('wd'),
+    sessionId: sessionB.id,
+    day: d,
+    isWorking: d !== 'sun',
+  }))
+
+  // Rooms (classrooms + labs + library + sports)
+  const roomDefs = [
+    { code: 'R101', name: 'Room 101', type: 'classroom' as const, capacity: 40, building: 'Block A' },
+    { code: 'R102', name: 'Room 102', type: 'classroom' as const, capacity: 40, building: 'Block A' },
+    { code: 'R103', name: 'Room 103', type: 'classroom' as const, capacity: 40, building: 'Block A' },
+    { code: 'R201', name: 'Room 201', type: 'classroom' as const, capacity: 40, building: 'Block A' },
+    { code: 'R202', name: 'Room 202', type: 'classroom' as const, capacity: 40, building: 'Block A' },
+    { code: 'R203', name: 'Room 203', type: 'classroom' as const, capacity: 40, building: 'Block A' },
+    { code: 'LAB-SCI', name: 'Science Lab', type: 'lab' as const, capacity: 30, building: 'Block B' },
+    { code: 'LAB-CS', name: 'Computer Lab', type: 'lab' as const, capacity: 30, building: 'Block B' },
+    { code: 'LIB', name: 'Library', type: 'library' as const, capacity: 50, building: 'Block C' },
+    { code: 'SPORT', name: 'Sports Ground', type: 'sports' as const, capacity: 200, building: 'Outdoor' },
+    { code: 'AUD', name: 'Auditorium', type: 'auditorium' as const, capacity: 300, building: 'Block C' },
+  ]
+  const rooms = roomDefs.map((r) => ({
+    id: uid('rm'),
+    sessionId: sessionB.id,
+    code: r.code,
+    name: r.name,
+    type: r.type,
+    capacity: r.capacity,
+    building: r.building,
+    active: true,
+    createdAt: iso(now),
+    updatedAt: iso(now),
+  }))
+  const roomByCode = (code: string) => rooms.find((r) => r.code === code)!
+
+  // Timetable: for each (class, section) generate Mon–Sat schedule using classSubjects
+  const timetable: any[] = []
+  const teachingDays: DayOfWeek[] = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat']
+  const subjectCycle = ['MATH', 'ENG', 'HIN', 'SCI', 'SST', 'CS', 'MATH', 'ENG', 'PE', 'ART']
+  sections.forEach((sec) => {
+    const clsSubjects = classSubjects.filter((cs) => cs.classId === sec.classId)
+    teachingDays.forEach((day, dayIdx) => {
+      periods.filter((p) => p.type === 'teaching').forEach((p, pIdx) => {
+        const code = subjectCycle[(dayIdx * 5 + pIdx) % subjectCycle.length]
+        const subject = subjects.find((s) => s.code === code)
+        if (!subject) return
+        const cs = clsSubjects.find((x) => x.subjectId === subject.id)
+        // Assign a room based on subject type (labs get the lab rooms, etc.)
+        let roomId: string | undefined
+        if (subject.code === 'CS') roomId = roomByCode('LAB-CS').id
+        else if (subject.code === 'SCI') roomId = roomByCode('LAB-SCI').id
+        else if (subject.code === 'PE') roomId = roomByCode('SPORT').id
+        else if (subject.code === 'ART') roomId = roomByCode('AUD').id
+        else {
+          // Cycle through classrooms R101..R106
+          const roomIdx = (sections.indexOf(sec) % 6) + 1
+          const roomCode = `R10${roomIdx}`
+          roomId = roomByCode(roomCode)?.id
+        }
+        timetable.push({
+          id: uid('tt'),
+          sessionId: sessionB.id,
+          classId: sec.classId,
+          sectionId: sec.id,
+          day,
+          periodId: p.id,
+          subjectId: subject.id,
+          teacherId: cs?.teacherId,
+          roomId,
+          createdAt: iso(now),
+          updatedAt: iso(now),
+        })
+      })
+    })
+  })
+
+  // Syllabus: 2 chapters per core subject
+  const syllabus: any[] = []
+  ;['MATH', 'ENG', 'SCI', 'SST'].forEach((code) => {
+    const subject = sub(code)
+    if (!subject) return
+    classes.slice(0, 8).forEach((c) => {
+      for (let i = 1; i <= 3; i++) {
+        syllabus.push({
+          id: uid('sy'),
+          subjectId: subject.id,
+          sessionId: sessionB.id,
+          classId: c.id,
+          order: i,
+          title: `${subject.name} — Chapter ${i}`,
+          description: `Key concepts and exercises for chapter ${i}`,
+          topics: [
+            { id: uid('to'), title: `Topic ${i}.1`, completed: i === 1 },
+            { id: uid('to'), title: `Topic ${i}.2`, completed: false },
+            { id: uid('to'), title: `Topic ${i}.3`, completed: false },
+          ],
+          progressPercent: i === 1 ? 100 : 0,
+          createdAt: iso(now),
+          updatedAt: iso(now),
+        })
+      }
+    })
+  })
+
+  // Homework: a few recent assignments
+  const homework: any[] = []
+  students.slice(0, 6).forEach((stu, idx) => {
+    const cs = classSubjects.find((x) => x.classId === stu.classId)
+    if (!cs) return
+    homework.push({
+      id: uid('hw'),
+      sessionId: sessionB.id,
+      classId: stu.classId,
+      sectionId: stu.sectionId,
+      subjectId: cs.subjectId,
+      teacherId: cs.teacherId,
+      type: 'homework' as const,
+      title: `Practice Set ${idx + 1}`,
+      description: 'Complete exercises 1-10 from the textbook. Show all working.',
+      assignedDate: iso(now).slice(0, 10),
+      dueDate: new Date(Date.now() + 86400000 * 2).toISOString().slice(0, 10),
+      createdAt: iso(now),
+      updatedAt: iso(now),
+    })
+  })
+
+  // Attendance: last 5 school days, all students in classes 1-3
+  const attendance: any[] = []
+  const attendClasses = classes.slice(4, 7) // "1", "2", "3"
+  for (let d = 0; d < 5; d++) {
+    const date = new Date(Date.now() - d * 86400000)
+    const day = date.getDay()
+    if (day === 0) continue // skip Sunday
+    const dateStr = date.toISOString().slice(0, 10)
+    attendClasses.forEach((c) => {
+      const sec = sections.find((s) => s.classId === c.id)!
+      const classStu = students.filter((s) => s.classId === c.id && s.sectionId === sec.id)
+      classStu.forEach((stu, idx) => {
+        const r = (idx + d) % 11
+        const status = r === 0 ? 'absent' : r === 1 ? 'late' : r === 2 ? 'leave' : 'present'
+        attendance.push({
+          id: uid('at'),
+          sessionId: sessionB.id,
+          classId: c.id,
+          sectionId: sec.id,
+          date: dateStr,
+          studentId: stu.id,
+          status,
+          lateMinutes: status === 'late' ? 10 + d * 5 : undefined,
+          createdAt: iso(date),
+          updatedAt: iso(date),
+        })
+      })
+    })
+  }
+
+  // Examinations: one mid-term + one final
+  const examinations: any[] = [
+    {
+      id: uid('exm'),
+      sessionId: sessionB.id,
+      name: 'Mid Term Examination 2026-27',
+      type: 'mid_term' as const,
+      startDate: '2026-09-15',
+      endDate: '2026-09-30',
+      classIds: [],
+      remarks: 'Syllabus: Chapters 1-3 of all subjects',
+      published: false,
+      createdAt: iso(now),
+      updatedAt: iso(now),
+    },
+    {
+      id: uid('exm'),
+      sessionId: sessionB.id,
+      name: 'Final Examination 2026-27',
+      type: 'final' as const,
+      startDate: '2027-03-01',
+      endDate: '2027-03-20',
+      classIds: [],
+      remarks: 'Syllabus: Full year',
+      published: false,
+      createdAt: iso(now),
+      updatedAt: iso(now),
+    },
+  ]
+  const examSubjectConfigs: any[] = []
+  examinations.forEach((ex) => {
+    subjects.filter((s) => s.countable).forEach((subject) => {
+      classes.slice(0, 6).forEach((c) => {
+        examSubjectConfigs.push({
+          id: uid('esc'),
+          examId: ex.id,
+          subjectId: subject.id,
+          classId: c.id,
+          maxMarks: subject.maxMarks,
+          passMarks: subject.passMarks,
+          examDate: ex.startDate,
+          startTime: '09:00',
+          createdAt: iso(now),
+          updatedAt: iso(now),
+        })
+      })
+    })
+  })
+
+  // Marks: for the mid-term exam, fill random marks for students in classes 1-3
+  const marks: any[] = []
+  const midTerm = examinations[0]
+  const midTermConfigs = examSubjectConfigs.filter((c) => c.examId === midTerm.id)
+  students.forEach((stu) => {
+    midTermConfigs
+      .filter((c) => c.classId === stu.classId)
+      .forEach((cfg) => {
+        const seed = (stu.id.charCodeAt(0) + cfg.subjectId.charCodeAt(0)) % 30
+        const absent = seed === 0
+        const marksObtained = absent ? 0 : Math.max(20, Math.min(cfg.maxMarks, 60 + seed))
+        marks.push({
+          id: uid('mk'),
+          examId: midTerm.id,
+          examSubjectConfigId: cfg.id,
+          studentId: stu.id,
+          subjectId: cfg.subjectId,
+          classId: cfg.classId,
+          marksObtained,
+          absent,
+          enteredBy: adminUser.id,
+          createdAt: iso(now),
+          updatedAt: iso(now),
+        })
+      })
+  })
+
   return {
-    meta: { version: 3, seededAt: iso(now) },
+    meta: { version: 6, seededAt: iso(now) },
     settings: {
       id: 'school',
       name: 'Navy Children School',
@@ -713,6 +1027,18 @@ export function buildSeed(): DB {
     leadCounter: leads.length,
     enquiries,
     leads,
+    subjects,
+    classSubjects,
+    periods,
+    timetable,
+    syllabus,
+    homework,
+    attendance,
+    examinations,
+    examSubjectConfigs,
+    marks,
+    rooms,
+    workingDays,
     audit: [
       {
         id: uid('aud'),

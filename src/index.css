@@ -57,4 +57,14 @@
 @media print {
   .no-print { display: none !important; }
   body { background: #fff; }
+
+  /* A4 print-friendly layout for report cards & receipts */
+  @page { size: A4; margin: 14mm; }
+  .rc-card, .receipt-card { page-break-inside: avoid; }
+  .rc-signatures { display: flex; justify-content: space-between; margin-top: 36px; gap: 16px; }
+  .rc-signatures > div { flex: 1; text-align: center; }
+  .rc-sig-line { border-top: 1px solid #0f172a; margin-top: 32px; padding-top: 4px; font-size: 11px; }
+  .rc-photo { width: 80px; height: 96px; border: 1px solid #cbd5e1; object-fit: cover; }
+  /* Hide the action bars / chrome when printing */
+  header, nav, aside, .actions-bar, .layout-sidebar, [data-no-print] { display: none !important; }
 }

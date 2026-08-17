@@ -3,16 +3,26 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { Layout } from '@/components/Layout'
 import { Breadcrumb } from '@/components/Breadcrumb'
 import { Icon } from '@/components/Icons'
-import { useDB, useAuth, useAudit } from '@/store/useDB'
+import { useDB, useAuth, useAudit, useActiveSession } from '@/store/useDB'
 import { useToast } from '@/components/Toast'
 import { ConfirmDialog } from '@/components/Modal'
+import { AssignFeeModal } from '@/components/AssignFeeModal'
 import { fullName, formatDate, calcAge, fileSize } from '@/utils/format'
 import { printElement } from '@/utils/print'
 import { nowISO } from '@/utils/id'
-import type { Student, StudentStatus, DB } from '@/types'
+import {
+  toINR,
+  netPayable,
+  dueAmount,
+  billingMonthLabel,
+  isLedgerDeletable,
+  isLedgerEditable,
+  paidForLedger,
+} from '@/utils/fee'
+import type { Student, StudentStatus, DB, FeeLedgerEntry } from '@/types'
 import { store } from '@/store/db'
 
-type Tab = 'overview' | 'family' | 'fees' | 'documents' | 'history' | 'audit'
+type Tab = 'overview' | 'family' | 'fees' | 'academics' | 'timetable' | 'documents' | 'history' | 'audit'
 
 export default function StudentProfilePage() {
   const { id } = useParams<{ id: string }>()
@@ -30,6 +40,9 @@ export default function StudentProfilePage() {
     sectionId: '',
     sessionId: '',
   })
+  const [assignOpen, setAssignOpen] = useState(false)
+  const [editingEntryId, setEditingEntryId] = useState<string | null>(null)
+  const [delEntry, setDelEntry] = useState<FeeLedgerEntry | null>(null)
 
   const student = useMemo(() => db.students.find((s) => s.id === id) ?? null, [db.students, id])
   if (!student) {
@@ -192,8 +205,15 @@ export default function StudentProfilePage() {
             </div>
           </div>
           <div className="flex flex-wrap gap-2 shrink-0">
-            <button className="btn-primary btn-sm" onClick={() => navigate(`/fees/collect?student=${student.id}`)}>
-              <Icon.Plus /> Collect Fee
+            <button
+              className="btn-primary btn-sm"
+              onClick={() => setAssignOpen(true)}
+              title="Assign a fee head to this student for the active session"
+            >
+              <Icon.Plus /> Assign Fee
+            </button>
+            <button className="btn-secondary btn-sm" onClick={() => navigate(`/fees/collect?student=${student.id}`)}>
+              <Icon.Check /> Collect Fee
             </button>
             <button className="btn-secondary btn-sm" onClick={() => printElement('student-printable', `Student ${student.admissionNo}`)}>
               <Icon.Print /> Print
@@ -263,6 +283,28 @@ export default function StudentProfilePage() {
           sub="Section occupancy"
           accent="bg-violet-50 text-violet-700"
           icon={<Icon.Class />}
+        />
+        <StatPill
+          label="Attendance (30d)"
+          value={(() => {
+            const start = new Date()
+            start.setDate(start.getDate() - 30)
+            const startISO = start.toISOString().slice(0, 10)
+            const att = db.attendance.filter((a) => a.studentId === student.id && a.date >= startISO)
+            if (att.length === 0) return '—'
+            const pres = att.filter((a) => a.status === 'present').length +
+                         att.filter((a) => a.status === 'half_day').length * 0.5
+            return `${Math.round((pres / att.length) * 100)}%`
+          })()}
+          sub={(() => {
+            const start = new Date()
+            start.setDate(start.getDate() - 30)
+            const startISO = start.toISOString().slice(0, 10)
+            const att = db.attendance.filter((a) => a.studentId === student.id && a.date >= startISO).length
+            return `${att} day(s) recorded`
+          })()}
+          accent="bg-sky-50 text-sky-700"
+          icon={<Icon.Check />}
         />
       </div>
 
@@ -351,7 +393,7 @@ export default function StudentProfilePage() {
       {/* Tabs section */}
       <div className="card mb-4">
         <div className="border-b border-slate-200 px-2 flex flex-wrap">
-          {(['overview', 'family', 'fees', 'documents', 'history', 'audit'] as Tab[]).map((t) => (
+          {(['overview', 'family', 'fees', 'academics', 'timetable', 'documents', 'history', 'audit'] as Tab[]).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
@@ -372,7 +414,22 @@ export default function StudentProfilePage() {
         <div className="p-4">
           {tab === 'overview' && <OverviewTab student={student} remarks={student.remarks ?? ''} />}
           {tab === 'family' && <FamilyTab student={student} />}
-          {tab === 'fees' && <FeesTab student={student} />}
+          {tab === 'fees' && (
+            <FeesTab
+              student={student}
+              onAssign={() => {
+                setEditingEntryId(null)
+                setAssignOpen(true)
+              }}
+              onEditEntry={(entryId) => {
+                setEditingEntryId(entryId)
+                setAssignOpen(true)
+              }}
+              onDeleteEntry={(entry) => setDelEntry(entry)}
+            />
+          )}
+          {tab === 'academics' && <AcademicsTab student={student} />}
+          {tab === 'timetable' && <StudentTimetableTab student={student} />}
           {tab === 'documents' && <DocumentsTab student={student} />}
           {tab === 'history' && <HistoryTab student={student} />}
           {tab === 'audit' && <AuditTab entries={studentAudit} />}
@@ -529,8 +586,59 @@ export default function StudentProfilePage() {
           </div>
         </div>
       )}
+
+      {/* Assign / Edit fee modal */}
+      <AssignFeeModal
+        open={assignOpen}
+        onClose={() => {
+          setAssignOpen(false)
+          setEditingEntryId(null)
+        }}
+        studentId={student.id}
+        editingEntryId={editingEntryId ?? undefined}
+      />
+
+      {/* Delete ledger entry confirmation */}
+      <ConfirmDialog
+        open={!!delEntry}
+        onClose={() => setDelEntry(null)}
+        onConfirm={() => {
+          if (delEntry) handleDeleteEntry(delEntry)
+          setDelEntry(null)
+        }}
+        title="Delete assigned fee?"
+        message={
+          delEntry
+            ? `Remove "${delEntry.description}"? This is only allowed when no payment has been collected against it.`
+            : ''
+        }
+        danger
+        confirmText="Delete"
+      />
     </Layout>
   )
+
+  function handleDeleteEntry(entry: FeeLedgerEntry) {
+    if (!student) return
+    if (!isLedgerDeletable(entry, db.feePayments)) {
+      toast.push('Cannot delete — payments exist on this entry. Refund or waive instead.', 'error')
+      return
+    }
+    const before = entry
+    store.setState((s: DB) => ({ ...s, feeLedger: s.feeLedger.filter((l) => l.id !== entry.id) }))
+    audit.log(
+      {
+        action: 'delete',
+        entity: 'fee_ledger',
+        entityId: entry.id,
+        entityLabel: entry.description,
+        description: `Deleted ledger entry "${entry.description}" for ${fullName(student)}`,
+        before,
+      },
+      user,
+    )
+    toast.push('Assigned fee removed', 'success')
+  }
 }
 
 function StatPill({
@@ -619,6 +727,8 @@ function labelOf(t: Tab) {
     overview: 'Overview',
     family: 'Family',
     fees: 'Fees',
+    academics: 'Academics',
+    timetable: 'Timetable',
     documents: 'Documents',
     history: 'Profile History',
     audit: 'Audit Log',
@@ -658,7 +768,192 @@ function FamilyTab(_props: { student: Student }) {
   )
 }
 
-function FeesTab({ student }: { student: Student }) {
+function AcademicsTab({ student }: { student: Student }) {
+  const db = useDB()
+
+  // Attendance (last 60 days)
+  const start = new Date()
+  start.setDate(start.getDate() - 60)
+  const startISO = start.toISOString().slice(0, 10)
+  const myAtt = db.attendance
+    .filter((a) => a.studentId === student.id && a.date >= startISO)
+    .sort((a, b) => b.date.localeCompare(a.date))
+  const present = myAtt.filter((a) => a.status === 'present').length
+  const absent = myAtt.filter((a) => a.status === 'absent').length
+  const late = myAtt.filter((a) => a.status === 'late').length
+  const leave = myAtt.filter((a) => a.status === 'leave').length
+  const half = myAtt.filter((a) => a.status === 'half_day').length
+  const attPct = myAtt.length === 0 ? 0 : Math.round(((present + half * 0.5) / myAtt.length) * 100)
+
+  // Marks: group by exam
+  const myMarks = db.marks.filter((m) => m.studentId === student.id)
+  const byExam = new Map<string, { exam: any; rows: any[] }>()
+  myMarks.forEach((m) => {
+    const exam = db.examinations.find((e) => e.id === m.examId)
+    if (!exam) return
+    if (!byExam.has(exam.id)) byExam.set(exam.id, { exam, rows: [] })
+    const cfg = db.examSubjectConfigs.find((c) => c.id === m.examSubjectConfigId)
+    const subject = db.subjects.find((s) => s.id === m.subjectId)
+    byExam.get(exam.id)!.rows.push({ m, cfg, subject })
+  })
+
+  // Homework for this class
+  const myHomework = db.homework
+    .filter((h) => h.classId === student.classId && (!h.sectionId || h.sectionId === student.sectionId))
+    .sort((a, b) => b.assignedDate.localeCompare(a.assignedDate))
+    .slice(0, 10)
+
+  return (
+    <div className="space-y-4">
+      {/* Attendance summary */}
+      <div>
+        <h4 className="text-xs font-semibold uppercase text-slate-500 mb-2">Attendance (last 60 days)</h4>
+        <div className="grid grid-cols-2 md:grid-cols-6 gap-2">
+          <Tile label="Days recorded" value={myAtt.length} />
+          <Tile label="Present" value={present} accent="text-emerald-700" />
+          <Tile label="Absent" value={absent} accent="text-rose-700" />
+          <Tile label="Late" value={late} accent="text-amber-700" />
+          <Tile label="Leave" value={leave} accent="text-violet-700" />
+          <Tile label="Attendance %" value={`${attPct}%`} accent={attPct >= 90 ? 'text-emerald-700' : attPct >= 75 ? 'text-amber-700' : 'text-rose-700'} />
+        </div>
+        {myAtt.length > 0 && (
+          <div className="mt-2 text-xs text-slate-500">
+            Last 10 days:
+            <span className="ml-1 font-mono">
+              {myAtt.slice(0, 10).map((a) => {
+                const tag = a.status === 'present' ? 'P' : a.status === 'absent' ? 'A' : a.status === 'late' ? 'L' : a.status === 'leave' ? 'LV' : 'HD'
+                return <span key={a.id} className={'ml-1 ' + (a.status === 'present' ? 'text-emerald-700' : a.status === 'absent' ? 'text-rose-700' : a.status === 'late' ? 'text-amber-700' : 'text-violet-700')}>{tag}</span>
+              })}
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Marks per exam */}
+      <div>
+        <h4 className="text-xs font-semibold uppercase text-slate-500 mb-2">Exam Marks</h4>
+        {byExam.size === 0 ? (
+          <p className="text-sm text-slate-500">No marks recorded yet. <a className="text-brand-600 hover:underline" href="/academics/marks">Enter marks</a>.</p>
+        ) : (
+          <div className="space-y-3">
+            {Array.from(byExam.values()).map(({ exam, rows }) => {
+              const countable = rows.filter((r) => r.subject?.countable)
+              const total = countable.reduce((s, r) => s + (r.cfg?.maxMarks ?? 0), 0)
+              const obtained = countable.filter((r) => !r.m.absent).reduce((s, r) => s + r.m.marksObtained, 0)
+              const pct = total === 0 ? 0 : Math.round((obtained / total) * 100)
+              return (
+                <div key={exam.id} className="rounded border border-slate-200">
+                  <div className="px-3 py-2 bg-slate-50/60 border-b border-slate-200 flex items-center justify-between flex-wrap gap-2">
+                    <div className="font-medium text-sm">{exam.name}</div>
+                    <div className="text-xs font-mono">
+                      <span className="text-slate-500">Total:</span> {obtained}/{total} ({pct}%)
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="table">
+                      <thead>
+                        <tr>
+                          <th>Subject</th>
+                          <th>Max</th>
+                          <th>Obtained</th>
+                          <th>%</th>
+                          <th>Grade</th>
+                          <th>Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((r) => {
+                          const pct = r.cfg && !r.m.absent ? Math.round((r.m.marksObtained / r.cfg.maxMarks) * 100) : 0
+                          const grade = r.m.absent ? 'AB' : pct >= 90 ? 'A+' : pct >= 80 ? 'A' : pct >= 70 ? 'B+' : pct >= 60 ? 'B' : pct >= 50 ? 'C' : pct >= (r.cfg?.passMarks ?? 35) ? 'D' : 'F'
+                          const passed = !r.m.absent && r.cfg && r.m.marksObtained >= r.cfg.passMarks
+                          return (
+                            <tr key={r.m.id}>
+                              <td className="text-sm">{r.subject?.name ?? '—'}</td>
+                              <td className="font-mono">{r.cfg?.maxMarks ?? '—'}</td>
+                              <td className="font-mono">{r.m.absent ? 'AB' : r.m.marksObtained}</td>
+                              <td className="font-mono">{r.m.absent ? '—' : `${pct}%`}</td>
+                              <td>
+                                <span className={
+                                  'badge ' +
+                                  (grade === 'A+' || grade === 'A' ? 'badge-green' :
+                                    grade === 'B+' || grade === 'B' ? 'badge-blue' :
+                                    grade === 'C' || grade === 'D' ? 'badge-amber' :
+                                    'badge-red')
+                                }>{grade}</span>
+                              </td>
+                              <td>
+                                {r.m.absent ? <span className="badge-slate">Absent</span> :
+                                  passed ? <span className="badge-green">Pass</span> :
+                                  <span className="badge-red">Fail</span>}
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Homework for this class */}
+      <div>
+        <h4 className="text-xs font-semibold uppercase text-slate-500 mb-2">Recent homework (class)</h4>
+        {myHomework.length === 0 ? (
+          <p className="text-sm text-slate-500">No assignments.</p>
+        ) : (
+          <div className="overflow-x-auto rounded border border-slate-200">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Type</th>
+                  <th>Title</th>
+                  <th>Subject</th>
+                  <th>Assigned</th>
+                  <th>Due</th>
+                </tr>
+              </thead>
+              <tbody>
+                {myHomework.map((h) => {
+                  const subject = db.subjects.find((s) => s.id === h.subjectId)
+                  const overdue = h.dueDate < new Date().toISOString().slice(0, 10)
+                  return (
+                    <tr key={h.id}>
+                      <td><span className="badge-blue capitalize">{h.type}</span></td>
+                      <td className="text-sm">{h.title}</td>
+                      <td className="text-sm">{subject?.name ?? '—'}</td>
+                      <td className="text-xs font-mono">{formatDate(h.assignedDate, db.settings.dateFormat)}</td>
+                      <td className={'text-xs font-mono ' + (overdue ? 'text-rose-700 font-semibold' : 'text-slate-600')}>{formatDate(h.dueDate, db.settings.dateFormat)}</td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <div className="text-xs text-slate-500 text-center">
+        Need a printable report card? <a className="text-brand-600 hover:underline" href="/academics/report-cards">Go to Report Cards</a>.
+      </div>
+    </div>
+  )
+}
+
+function FeesTab({
+  student,
+  onAssign,
+  onEditEntry,
+  onDeleteEntry,
+}: {
+  student: Student
+  onAssign: () => void
+  onEditEntry: (entryId: string) => void
+  onDeleteEntry: (entry: FeeLedgerEntry) => void
+}) {
   const db = useDB()
   const navigate = useNavigate()
   const ledger = useMemo(() => {
@@ -673,31 +968,83 @@ function FeesTab({ student }: { student: Student }) {
       .sort((a, b) => b.paidOn.localeCompare(a.paidOn))
   }, [db.feePayments, student.id])
 
+  // Group by session for summary
+  const bySession = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        sessionId: string
+        sessionName: string
+        entries: FeeLedgerEntry[]
+        assigned: number
+        discount: number
+        fine: number
+        paid: number
+        due: number
+      }
+    >()
+    ledger.forEach((l) => {
+      const session = db.sessions.find((s) => s.id === l.sessionId)
+      const key = l.sessionId
+      if (!map.has(key)) {
+        map.set(key, {
+          sessionId: l.sessionId,
+          sessionName: session?.name ?? '—',
+          entries: [],
+          assigned: 0,
+          discount: 0,
+          fine: 0,
+          paid: 0,
+          due: 0,
+        })
+      }
+      const bucket = map.get(key)!
+      bucket.entries.push(l)
+      // `entry.amount` is the GROSS assigned fee (v4+ convention).
+      // Net = amount - discount - concession + fine (computed at read time).
+      bucket.assigned += toINR(l.amount)
+      bucket.discount += toINR(l.discount)
+      bucket.fine += toINR(l.fine)
+      bucket.paid += paidForLedger(l.id, payments)
+      bucket.due += dueAmount(l.amount, l.discount, l.concession, l.fine, l.paid)
+    })
+    return Array.from(map.values()).sort((a, b) =>
+      b.sessionName.localeCompare(a.sessionName),
+    )
+  }, [ledger, payments, db.sessions])
+
   const totals = useMemo(() => {
     return ledger.reduce(
       (acc, l) => {
-        const net = l.amount - l.discount - l.concession + l.fine
-        acc.amount += l.amount
-        acc.discount += l.discount
-        acc.paid += l.paid
-        acc.outstanding += Math.max(0, net - l.paid)
+        // `entry.amount` is the GROSS assigned fee (v4+ convention).
+        acc.assigned += toINR(l.amount)
+        acc.discount += toINR(l.discount)
+        acc.fine += toINR(l.fine)
+        acc.paid += paidForLedger(l.id, payments)
+        acc.due += dueAmount(l.amount, l.discount, l.concession, l.fine, l.paid)
         return acc
       },
-      { amount: 0, discount: 0, paid: 0, outstanding: 0 },
+      { assigned: 0, discount: 0, fine: 0, paid: 0, due: 0 },
     )
-  }, [ledger])
+  }, [ledger, payments])
 
   return (
-    <div className="space-y-3">
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        <Tile label="Total billed" value={`₹ ${totals.amount.toLocaleString('en-IN')}`} />
-        <Tile label="Discount" value={`₹ ${totals.discount.toLocaleString('en-IN')}`} accent="text-emerald-700" />
+    <div className="space-y-4">
+      {/* Summary tiles */}
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+        <Tile label="Total assigned" value={`₹ ${totals.assigned.toLocaleString('en-IN')}`} />
+        <Tile label="Discount" value={totals.discount > 0 ? `−₹ ${totals.discount.toLocaleString('en-IN')}` : '—'} accent="text-emerald-700" />
+        <Tile label="Fine" value={totals.fine > 0 ? `+₹ ${totals.fine.toLocaleString('en-IN')}` : '—'} accent="text-rose-700" />
         <Tile label="Paid" value={`₹ ${totals.paid.toLocaleString('en-IN')}`} accent="text-brand-700" />
-        <Tile label="Outstanding" value={`₹ ${totals.outstanding.toLocaleString('en-IN')}`} accent={totals.outstanding > 0 ? 'text-rose-700' : 'text-emerald-700'} />
+        <Tile label="Outstanding" value={`₹ ${totals.due.toLocaleString('en-IN')}`} accent={totals.due > 0 ? 'text-rose-700' : 'text-emerald-700'} />
       </div>
+
       <div className="flex flex-wrap gap-2">
-        <button className="btn-primary btn-sm" onClick={() => navigate(`/fees/collect?student=${student.id}`)}>
-          <Icon.Plus /> Collect Fee
+        <button className="btn-primary btn-sm" onClick={onAssign}>
+          <Icon.Plus /> Assign Fee
+        </button>
+        <button className="btn-secondary btn-sm" onClick={() => navigate(`/fees/collect?student=${student.id}`)}>
+          <Icon.Check /> Collect Fee
         </button>
         <button className="btn-secondary btn-sm" onClick={() => navigate(`/fees/ledger?student=${student.id}`)}>
           <Icon.Book /> Full Ledger
@@ -706,56 +1053,227 @@ function FeesTab({ student }: { student: Student }) {
           <Icon.Session /> Online Pay
         </button>
       </div>
+
+      {/* Per-session assigned fee heads */}
       <div>
-        <h4 className="text-xs font-semibold uppercase text-slate-500 mb-1">Recent dues</h4>
-        {ledger.length === 0 ? (
-          <p className="text-sm text-slate-500">No ledger entries yet.</p>
+        <h4 className="text-xs font-semibold uppercase text-slate-500 mb-2">Assigned fees (per session)</h4>
+        {bySession.length === 0 ? (
+          <div className="rounded border border-dashed border-slate-200 p-4 text-sm text-slate-500 bg-slate-50/60">
+            No fees assigned yet.{' '}
+            <button className="text-brand-600 hover:underline" onClick={onAssign}>
+              Assign one now
+            </button>
+            .
+          </div>
         ) : (
-          <table className="table">
-            <thead><tr><th>Description</th><th>Due</th><th>Amount</th><th>Discount</th><th>Fine</th><th>Paid</th><th>Status</th></tr></thead>
-            <tbody>
-              {ledger.slice(0, 6).map((l) => (
-                <tr key={l.id}>
-                  <td className="text-sm">{l.description}</td>
-                  <td className="text-xs">{formatDate(l.dueDate, db.settings.dateFormat)}</td>
-                  <td className="font-mono">₹ {l.amount.toLocaleString('en-IN')}</td>
-                  <td className="font-mono text-emerald-700">{l.discount ? `−₹ ${l.discount.toLocaleString('en-IN')}` : '—'}</td>
-                  <td className="font-mono text-rose-700">{l.fine ? `+₹ ${l.fine.toLocaleString('en-IN')}` : '—'}</td>
-                  <td className="font-mono">₹ {l.paid.toLocaleString('en-IN')}</td>
-                  <td>
-                    <span className={
-                      l.status === 'paid' ? 'badge-green' :
-                      l.status === 'partial' ? 'badge-amber' :
-                      l.status === 'overpaid' ? 'badge-blue' :
-                      'badge-slate'
-                    }>{l.status}</span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="space-y-3">
+            {bySession.map((b) => {
+              const session = db.sessions.find((s) => s.id === b.sessionId)
+              return (
+                <div key={b.sessionId} className="rounded border border-slate-200">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-50/60 border-b border-slate-200">
+                    <div className="font-medium text-slate-800 flex items-center gap-2">
+                      <Icon.Session /> {b.sessionName}
+                      {session?.active && <span className="badge-blue">Active</span>}
+                    </div>
+                    <div className="flex flex-wrap gap-3 text-xs text-slate-600 font-mono">
+                      <span>Assigned: <span className="text-slate-800">₹ {b.assigned.toLocaleString('en-IN')}</span></span>
+                      {b.discount > 0 && <span className="text-emerald-700">−₹ {b.discount.toLocaleString('en-IN')}</span>}
+                      {b.fine > 0 && <span className="text-rose-700">+₹ {b.fine.toLocaleString('en-IN')}</span>}
+                      <span>Paid: <span className="text-brand-700">₹ {b.paid.toLocaleString('en-IN')}</span></span>
+                      <span>Due: <span className={b.due > 0 ? 'text-rose-700 font-semibold' : 'text-emerald-700'}>{b.due > 0 ? `₹ ${b.due.toLocaleString('en-IN')}` : 'Cleared'}</span></span>
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="table">
+                      <thead>
+                        <tr>
+                          <th>Month</th>
+                          <th>Fee head</th>
+                          <th>Assigned</th>
+                          <th>Disc.</th>
+                          <th>Fine</th>
+                          <th>Net</th>
+                          <th>Paid</th>
+                          <th>Due</th>
+                          <th>Status</th>
+                          <th></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {b.entries.map((l) => {
+                          const head = db.feeHeads.find((h) => h.id === l.feeHeadId)
+                          const net = netPayable(l.amount, l.discount, l.concession, l.fine)
+                          const paid = paidForLedger(l.id, payments)
+                          const due = dueAmount(l.amount, l.discount, l.concession, l.fine, paid)
+                          const canEdit = isLedgerEditable(l)
+                          const canDelete = isLedgerDeletable(l, payments)
+                          return (
+                            <tr key={l.id}>
+                              <td className="text-xs font-mono">{billingMonthLabel(l.billingMonth)}</td>
+                              <td className="text-sm">
+                                <div className="font-medium">{head?.name ?? '—'}</div>
+                                <div className="text-[10px] text-slate-500">{head?.code} · {head?.category}</div>
+                              </td>
+                              <td className="font-mono">₹ {l.amount.toLocaleString('en-IN')}</td>
+                              <td className="font-mono text-emerald-700">{l.discount ? `−₹ ${l.discount.toLocaleString('en-IN')}` : '—'}</td>
+                              <td className="font-mono text-rose-700">{l.fine ? `+₹ ${l.fine.toLocaleString('en-IN')}` : '—'}</td>
+                              <td className="font-mono">₹ {net.toLocaleString('en-IN')}</td>
+                              <td className="font-mono text-brand-700">₹ {paid.toLocaleString('en-IN')}</td>
+                              <td className={'font-mono ' + (due > 0 ? 'text-rose-700' : 'text-emerald-700')}>
+                                ₹ {due.toLocaleString('en-IN')}
+                              </td>
+                              <td>
+                                <span className={
+                                  l.status === 'paid' ? 'badge-green' :
+                                  l.status === 'partial' ? 'badge-amber' :
+                                  l.status === 'overpaid' ? 'badge-blue' :
+                                  l.status === 'overdue' ? 'badge-red' :
+                                  'badge-slate'
+                                }>{l.status}</span>
+                              </td>
+                              <td>
+                                <div className="flex gap-1">
+                                  <button
+                                    className="btn-ghost btn-sm"
+                                    disabled={!canEdit}
+                                    title={canEdit ? 'Edit assignment' : 'Cannot edit — payment received'}
+                                    onClick={() => onEditEntry(l.id)}
+                                  >
+                                    <Icon.Edit />
+                                  </button>
+                                  <button
+                                    className="btn-ghost btn-sm text-rose-600"
+                                    disabled={!canDelete}
+                                    title={canDelete ? 'Delete assignment' : 'Cannot delete — payment received'}
+                                    onClick={() => onDeleteEntry(l)}
+                                  >
+                                    <Icon.Trash />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
         )}
       </div>
+
+      {/* Recent payments */}
       <div>
-        <h4 className="text-xs font-semibold uppercase text-slate-500 mb-1">Recent payments</h4>
+        <h4 className="text-xs font-semibold uppercase text-slate-500 mb-1">Recent payments / receipts</h4>
         {payments.length === 0 ? (
           <p className="text-sm text-slate-500">No payments yet.</p>
         ) : (
-          <table className="table">
-            <thead><tr><th>Receipt</th><th>Date</th><th>Amount</th><th>Mode</th><th>Gateway</th><th>Status</th></tr></thead>
-            <tbody>
-              {payments.slice(0, 6).map((p) => (
-                <tr key={p.id}>
-                  <td className="font-mono text-xs">{p.receiptNo}</td>
-                  <td className="text-xs">{formatDate(p.paidOn, db.settings.dateFormat)}</td>
-                  <td className="font-mono">₹ {p.amount.toLocaleString('en-IN')}</td>
-                  <td><span className="badge-blue uppercase">{p.mode}</span></td>
-                  <td className="text-xs">{p.gateway ?? '—'}</td>
-                  <td><span className="badge-green">{p.status}</span></td>
+          <div className="overflow-x-auto rounded border border-slate-200">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Receipt</th>
+                  <th>Date</th>
+                  <th>Amount</th>
+                  <th>Mode</th>
+                  <th>Gateway</th>
+                  <th>Allocations</th>
+                  <th>Status</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {payments.slice(0, 8).map((p) => (
+                  <tr key={p.id}>
+                    <td className="font-mono text-xs">{p.receiptNo}</td>
+                    <td className="text-xs">{formatDate(p.paidOn, db.settings.dateFormat)}</td>
+                    <td className="font-mono">₹ {p.amount.toLocaleString('en-IN')}</td>
+                    <td><span className="badge-blue uppercase">{p.mode}</span></td>
+                    <td className="text-xs">{p.gateway ?? '—'}</td>
+                    <td className="text-xs">{p.allocations.length} item(s)</td>
+                    <td><span className={
+                      p.status === 'success' ? 'badge-green' :
+                      p.status === 'pending' ? 'badge-amber' :
+                      p.status === 'failed' ? 'badge-red' :
+                      'badge-slate'
+                    }>{p.status}</span></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* All ledger entries (full) */}
+      <div>
+        <h4 className="text-xs font-semibold uppercase text-slate-500 mb-1">All ledger entries ({ledger.length})</h4>
+        {ledger.length === 0 ? (
+          <p className="text-sm text-slate-500">No ledger entries yet.</p>
+        ) : (
+          <div className="overflow-x-auto rounded border border-slate-200">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Description</th>
+                  <th>Due</th>
+                  <th>Amount</th>
+                  <th>Disc.</th>
+                  <th>Fine</th>
+                  <th>Paid</th>
+                  <th>Status</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {ledger.map((l) => {
+                  const canEdit = isLedgerEditable(l)
+                  const canDelete = isLedgerDeletable(l, payments)
+                  return (
+                    <tr key={l.id}>
+                      <td className="text-sm">{l.description}</td>
+                      <td className="text-xs">{formatDate(l.dueDate, db.settings.dateFormat)}</td>
+                      <td className="font-mono">₹ {l.amount.toLocaleString('en-IN')}</td>
+                      <td className="font-mono text-emerald-700">{l.discount ? `−₹ ${l.discount.toLocaleString('en-IN')}` : '—'}</td>
+                      <td className="font-mono text-rose-700">{l.fine ? `+₹ ${l.fine.toLocaleString('en-IN')}` : '—'}</td>
+                      <td className="font-mono">₹ {l.paid.toLocaleString('en-IN')}</td>
+                      <td>
+                        <span className={
+                          l.status === 'paid' ? 'badge-green' :
+                          l.status === 'partial' ? 'badge-amber' :
+                          l.status === 'overpaid' ? 'badge-blue' :
+                          l.status === 'overdue' ? 'badge-red' :
+                          'badge-slate'
+                        }>{l.status}</span>
+                      </td>
+                      <td>
+                        <div className="flex gap-1">
+                          <button
+                            className="btn-ghost btn-sm"
+                            disabled={!canEdit}
+                            title={canEdit ? 'Edit' : 'Cannot edit — payment received'}
+                            onClick={() => onEditEntry(l.id)}
+                          >
+                            <Icon.Edit />
+                          </button>
+                          <button
+                            className="btn-ghost btn-sm text-rose-600"
+                            disabled={!canDelete}
+                            title={canDelete ? 'Delete' : 'Cannot delete — payment received'}
+                            onClick={() => onDeleteEntry(l)}
+                          >
+                            <Icon.Trash />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
     </div>
@@ -831,6 +1349,103 @@ function AuditTab({ entries }: { entries: any[] }) {
         </li>
       ))}
     </ul>
+  )
+}
+
+function StudentTimetableTab({ student }: { student: Student }) {
+  const db = useDB()
+  // Auto-load this student's class/section timetable for the active session
+  const active = useActiveSession()
+  const periods = useMemo(
+    () => (active ? db.periods.filter((p) => p.sessionId === active.id && p.isActive).sort((a, b) => a.displayOrder - b.displayOrder) : []),
+    [db.periods, active],
+  )
+  const workingDaySet = useMemo(() => {
+    if (!active) return new Set<string>()
+    const map = new Map<string, boolean>()
+    db.workingDays.filter((w) => w.sessionId === active.id).forEach((w) => map.set(w.day, w.isWorking))
+    // default all true
+    ;['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].forEach((d) => {
+      if (!map.has(d)) map.set(d, d !== 'sun')
+    })
+    return new Set(Array.from(map.entries()).filter(([_, v]) => v).map(([k]) => k))
+  }, [db.workingDays, active])
+  const days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const
+  const subjects = useMemo(() => (active ? db.subjects.filter((s) => s.sessionId === active.id) : []), [db.subjects, active])
+  const teachingStaff = useMemo(() => db.staff.filter((s) => s.status === 'active'), [db.staff])
+  const rooms = useMemo(() => (active ? db.rooms.filter((r) => r.sessionId === active.id) : []), [db.rooms, active])
+  const cls = db.classes.find((c) => c.id === student.classId)
+  const sec = db.sections.find((s) => s.id === student.sectionId)
+  const entries = useMemo(
+    () =>
+      active
+        ? db.timetable.filter(
+            (e) => e.sessionId === active.id && e.classId === student.classId && e.sectionId === student.sectionId,
+          )
+        : [],
+    [db.timetable, active, student.classId, student.sectionId],
+  )
+  const grid = new Map<string, any>()
+  entries.forEach((e) => grid.set(`${e.day}__${e.periodId}`, e))
+  const dayLabels: Record<string, string> = { mon: 'Mon', tue: 'Tue', wed: 'Wed', thu: 'Thu', fri: 'Fri', sat: 'Sat', sun: 'Sun' }
+  const visibleDays = days.filter((d) => workingDaySet.has(d))
+
+  return (
+    <div className="space-y-3">
+      <div className="rounded border border-slate-200 bg-slate-50/60 p-3 text-sm">
+        <div className="text-[10px] uppercase text-slate-500">Auto-loaded for</div>
+        <div className="font-medium">{cls?.name ?? '—'} / Section {sec?.name ?? '—'}</div>
+        <div className="text-xs text-slate-500">{active?.name ?? '—'}</div>
+      </div>
+      {entries.length === 0 ? (
+        <p className="text-sm text-slate-500">No timetable configured for this class/section yet. <a className="text-brand-600 hover:underline" href="/academics/timetable">Configure now</a>.</p>
+      ) : (
+        <div className="overflow-x-auto rounded border border-slate-200">
+          <table className="table">
+            <thead>
+              <tr>
+                <th className="bg-slate-50">Day</th>
+                {periods.map((p) => (
+                  <th key={p.id} className={p.type === 'teaching' ? '' : 'bg-amber-50'}>
+                    <div className="text-xs">
+                      <div className="font-semibold">{p.name}</div>
+                      <div className="text-slate-400 font-normal">{p.startTime}–{p.endTime}</div>
+                    </div>
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {visibleDays.map((d) => (
+                <tr key={d}>
+                  <td className="font-medium text-sm bg-slate-50">{dayLabels[d]}</td>
+                  {periods.map((p) => {
+                    if (p.type !== 'teaching') {
+                      return <td key={p.id} className="bg-amber-50 text-center text-xs text-amber-700 font-medium">{p.name.toUpperCase()}</td>
+                    }
+                    const cell = grid.get(`${d}__${p.id}`)
+                    const subj = cell?.subjectId ? subjects.find((s) => s.id === cell.subjectId) : null
+                    const tch = cell?.teacherId ? teachingStaff.find((t) => t.id === cell.teacherId) : null
+                    const room = cell?.roomId ? rooms.find((r) => r.id === cell.roomId) : null
+                    return (
+                      <td key={p.id} className="align-top">
+                        {cell ? (
+                          <div className="text-xs">
+                            <div className="font-semibold">{subj?.name ?? '—'}</div>
+                            {tch && <div className="text-slate-600">{tch.firstName} {tch.lastName}</div>}
+                            {room && <div className="text-violet-600">📍 {room.name}</div>}
+                          </div>
+                        ) : <span className="text-slate-300 text-xs">—</span>}
+                      </td>
+                    )
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
   )
 }
 

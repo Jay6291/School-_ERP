@@ -100,7 +100,11 @@ export default function GenerateLedgerPage() {
           if (existingKey.has(key)) continue
           existingKey.add(key)
 
-          // Apply discount if exists for this student
+          // Apply discount if exists for this student.
+          // Convention (v4+): `entry.amount` is the GROSS assigned fee;
+          // `entry.discount` is the discount applied. We do NOT mutate
+          // `amount` to net — Net Payable is computed as
+          // `amount - discount + fine` at read time.
           const discount = db.feeDiscounts.find(
             (d) =>
               d.studentId === stu.id &&
@@ -108,15 +112,14 @@ export default function GenerateLedgerPage() {
               d.active &&
               (d.feeHeadId == null || d.feeHeadId === head.id),
           )
-          let finalAmount = item.amount
+          let grossAmount = item.amount
           let discountAmt = 0
           if (discount) {
             if (discount.percent) {
               discountAmt = Math.round((item.amount * discount.percent) / 100)
-              finalAmount = item.amount - discountAmt
+              discountAmt = Math.min(discountAmt, item.amount)
             } else if (discount.amount) {
               discountAmt = Math.min(item.amount, discount.amount)
-              finalAmount = item.amount - discountAmt
             }
           }
           const dueDay = Math.min(Math.max(1, item.dueDay ?? 10), 28)
@@ -128,7 +131,7 @@ export default function GenerateLedgerPage() {
             structureId: structure.id,
             billingMonth,
             description: `${head.name} — ${MONTHS[month - 1]} ${year}`,
-            amount: finalAmount,
+            amount: grossAmount,
             discount: discountAmt,
             concession: 0,
             fine: 0,
