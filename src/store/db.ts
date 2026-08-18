@@ -113,6 +113,14 @@ function migrate(s: DB): DB {
   if (!out.meta.version || out.meta.version < 9) {
     out.meta = { ...out.meta, version: 9 }
   }
+
+  // v9 → v10: Substitute Teacher support (date-specific overrides for
+  // recurring TimetableEntry rows). The new table defaults to empty
+  // so existing user data is preserved.
+  if (out.timetableSubstitutes == null) out.timetableSubstitutes = []
+  if (!out.meta.version || out.meta.version < 10) {
+    out.meta = { ...out.meta, version: 10 }
+  }
   return out
 }
 

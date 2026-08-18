@@ -678,6 +678,47 @@ export interface TimetableEntry {
   updatedAt: string
 }
 
+/**
+ * A date-specific substitute-teacher override for a regular TimetableEntry.
+ *
+ * Recurring weekly timetable entries live in `TimetableEntry`. When the
+ * assigned teacher is unavailable on a specific date, the admin records a
+ * `TimetableSubstitute` here. Profiles (Student / Staff / Teacher) and the
+ * daily timetable view resolve the *effective* teacher at render time:
+ *   - if a substitute exists for (date, timetableEntryId), the substitute
+ *     teacher is used;
+ *   - otherwise the original `TimetableEntry.teacherId` is used.
+ *
+ * The class / section / day / period / subject are intentionally NOT
+ * duplicated — they are read off the linked `timetableEntryId`. We do
+ * cache them for fast list rendering and to keep the substitute table
+ * self-contained for queries.
+ */
+export interface TimetableSubstitute {
+  id: ID
+  sessionId: ID
+  /** The recurring timetable entry being overridden */
+  timetableEntryId: ID
+  /** yyyy-mm-dd — the specific date on which the substitution applies */
+  date: string
+  /** Cached from TimetableEntry for fast filtering & rendering */
+  day: DayOfWeek
+  classId: ID
+  sectionId: ID
+  periodId: ID
+  subjectId?: ID
+  /** Original teacher (cached from TimetableEntry) */
+  originalTeacherId?: ID
+  /** The teacher who will actually take the class on `date` */
+  substituteTeacherId: ID
+  /** Free-text reason: "Sick leave", "Training", "Off-duty", etc. */
+  reason?: string
+  remarks?: string
+  createdAt: string
+  updatedAt: string
+  createdBy?: ID
+}
+
 // ---------- Syllabus ----------
 
 export interface SyllabusChapter {
@@ -876,6 +917,8 @@ export interface DB {
   // v6+ — Dynamic Timetable
   rooms: Room[]
   workingDays: WorkingDayConfig[]
+  // v10+ — Substitute teacher overrides (date-specific)
+  timetableSubstitutes?: TimetableSubstitute[]
   // v7+ — Leave Management & Refunds
   leaves?: LeaveApplication[]
   refunds?: FeeRefund[]

@@ -21,6 +21,7 @@ import {
 } from '@/utils/fee'
 import type { Student, StudentStatus, DB, FeeLedgerEntry } from '@/types'
 import { store } from '@/store/db'
+import { toYMD, resolveTeacherForDate } from '@/utils/timetable'
 
 type Tab = 'overview' | 'family' | 'fees' | 'academics' | 'timetable' | 'documents' | 'history' | 'audit'
 
@@ -1422,6 +1423,27 @@ function StudentTimetableTab({ student }: { student: Student }) {
   entries.forEach((e) => grid.set(`${e.day}__${e.periodId}`, e))
   const dayLabels: Record<string, string> = { mon: 'Mon', tue: 'Tue', wed: 'Wed', thu: 'Thu', fri: 'Fri', sat: 'Sat', sun: 'Sun' }
   const visibleDays = days.filter((d) => workingDaySet.has(d))
+  const todayYmd = useMemo(() => toYMD(new Date()), [])
+  const todayDayIdx = new Date().getDay() // 0=Sun
+  const todayDay = (['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][todayDayIdx]) as
+    | 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun'
+
+  // Today's classes for this student, with the *effective* teacher resolved
+  // (i.e. substitute applied if one is set for today).
+  const todayClasses = useMemo(() => {
+    if (!active) return []
+    return entries
+      .filter((e) => e.day === todayDay)
+      .map((e) => {
+        const resolved = resolveTeacherForDate(db, e, todayYmd)
+        return { entry: e, resolved }
+      })
+      .sort((a, b) => {
+        const pa = periods.find((p) => p.id === a.entry.periodId)?.displayOrder ?? 99
+        const pb = periods.find((p) => p.id === b.entry.periodId)?.displayOrder ?? 99
+        return pa - pb
+      })
+  }, [entries, todayDay, todayYmd, db, active, periods])
 
   return (
     <div className="space-y-3">
@@ -1430,8 +1452,61 @@ function StudentTimetableTab({ student }: { student: Student }) {
         <div className="font-medium">{cls?.name ?? '—'} / Section {sec?.name ?? '—'}</div>
         <div className="text-xs text-slate-500">{active?.name ?? '—'}</div>
       </div>
+
+      {/* Today's classes (effective teacher w/ substitute resolution) */}
+      <div className="rounded border border-slate-200 p-3 bg-white">
+        <h3 className="text-sm font-semibold text-slate-700 mb-2">
+          Today · {dayLabels[todayDay]} · {todayYmd}
+        </h3>
+        {todayClasses.length === 0 ? (
+          <p className="text-sm text-slate-500">No classes scheduled for today.</p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 text-xs">
+            {todayClasses.map(({ entry: e, resolved }) => {
+              const p = periods.find((pp) => pp.id === e.periodId)
+              const subj = subjects.find((s) => s.id === e.subjectId)
+              const tch = resolved.teacherId ? teachingStaff.find((t) => t.id === resolved.teacherId) : null
+              const origTch = e.teacherId ? teachingStaff.find((t) => t.id === e.teacherId) : null
+              const room = rooms.find((r) => r.id === e.roomId)
+              if (p?.type !== 'teaching') return null
+              return (
+                <div
+                  key={e.id}
+                  className={
+                    'rounded border p-2 ' +
+                    (resolved.isSubstitute
+                      ? 'border-amber-300 bg-amber-50'
+                      : 'border-slate-200 bg-white')
+                  }
+                >
+                  <div className="font-mono text-[10px] text-slate-500">
+                    {p.startTime}–{p.endTime} · {p.name}
+                  </div>
+                  <div className="font-semibold text-slate-800">{subj?.name ?? '—'}</div>
+                  <div className="text-slate-600">
+                    {tch ? `${tch.firstName} ${tch.lastName}` : '— no teacher —'}
+                  </div>
+                  {resolved.isSubstitute && (
+                    <div className="text-amber-700 mt-0.5">
+                      ⤳ Substitute (orig: {origTch ? `${origTch.firstName} ${origTch.lastName}` : '—'})
+                    </div>
+                  )}
+                  {room && <div className="text-violet-600">📍 {room.name}</div>}
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
       {entries.length === 0 ? (
-        <p className="text-sm text-slate-500">No timetable configured for this class/section yet. <a className="text-brand-600 hover:underline" href="/academics/timetable">Configure now</a>.</p>
+        <p className="text-sm text-slate-500">
+          No timetable configured for this class/section yet.{' '}
+          <a className="text-brand-600 hover:underline" href="/academics/timetable">
+            Configure now
+          </a>
+          .
+        </p>
       ) : (
         <div className="overflow-x-auto rounded border border-slate-200">
           <table className="table">

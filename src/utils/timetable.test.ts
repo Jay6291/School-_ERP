@@ -1,8 +1,18 @@
-// Smoke test for timetable conflict detection.
+// Smoke test for timetable conflict detection + substitute resolution.
 // Run with: npx tsx src/utils/timetable.test.ts
 
-import { detectConflicts, firstConflict } from './timetable'
-import type { DB, TimetableEntry } from '@/types'
+import {
+  detectConflicts,
+  firstConflict,
+  toYMD,
+  dayOfWeekFromYMD,
+  findSubstituteForEntry,
+  resolveTeacherForDate,
+  checkSubstituteConflict,
+  activeSubstitutesForDate,
+  substitutesForStaff,
+} from './timetable'
+import type { DB, TimetableEntry, TimetableSubstitute } from '@/types'
 
 let passed = 0
 let failed = 0
@@ -147,6 +157,143 @@ header('firstConflict returns the blocking one or null')
   expect('firstConflict non-null', c !== null, true)
   const ok = firstConflict(db, { sessionId: SID, classId: C2, sectionId: S1B, day: 'tue', periodId: P1, teacherId: T1 })
   expect('firstConflict null when clear', ok, null)
+}
+
+// =====================================================
+// Substitute teacher resolution
+// =====================================================
+
+const SUB_DATE = '2026-08-20' // a Thursday
+const SUB_DATE_2 = '2026-08-21' // a Friday
+function mkSub(over: Partial<TimetableSubstitute> = {}): TimetableSubstitute {
+  return {
+    id: 'subs_' + Math.random().toString(36).slice(2, 8),
+    sessionId: SID,
+    timetableEntryId: 'e1',
+    date: SUB_DATE,
+    day: 'thu',
+    classId: C1,
+    sectionId: S1,
+    periodId: P1,
+    subjectId: 'sub_1',
+    originalTeacherId: T1,
+    substituteTeacherId: T2,
+    reason: 'Sick leave',
+    createdAt: now,
+    updatedAt: now,
+    ...over,
+  }
+}
+
+header('toYMD formats today as yyyy-mm-dd')
+{
+  const d = new Date(2026, 7, 18) // 18 Aug 2026
+  expect('toYMD', toYMD(d), '2026-08-18')
+}
+
+header('dayOfWeekFromYMD resolves weekday')
+{
+  expect('2026-08-17 is mon', dayOfWeekFromYMD('2026-08-17'), 'mon')
+  expect('2026-08-20 is thu', dayOfWeekFromYMD('2026-08-20'), 'thu')
+  expect('2026-08-23 is sun', dayOfWeekFromYMD('2026-08-23'), 'sun')
+}
+
+header('findSubstituteForEntry: returns the override for the date or null')
+{
+  const entry = mkEntry({ id: 'e1' })
+  const db = dbOf([entry])
+  db.timetableSubstitutes = [mkSub({ timetableEntryId: 'e1', date: SUB_DATE, substituteTeacherId: T2 })]
+  expect('found', findSubstituteForEntry(db, 'e1', SUB_DATE)?.substituteTeacherId, T2)
+  expect('not found (different date)', findSubstituteForEntry(db, 'e1', '2026-08-22'), null)
+  expect('not found (different entry)', findSubstituteForEntry(db, 'e99', SUB_DATE), null)
+}
+
+header('resolveTeacherForDate: returns substitute when present, else original')
+{
+  const entry = mkEntry({ id: 'e1', teacherId: T1 })
+  const db = dbOf([entry])
+  // No substitute
+  let r = resolveTeacherForDate(db, entry, SUB_DATE)
+  expect('no sub → original', r.teacherId, T1)
+  expect('no sub → not flagged', r.isSubstitute, false)
+  // With substitute
+  db.timetableSubstitutes = [mkSub({ timetableEntryId: 'e1', date: SUB_DATE, substituteTeacherId: T2 })]
+  r = resolveTeacherForDate(db, entry, SUB_DATE)
+  expect('with sub → substitute', r.teacherId, T2)
+  expect('with sub → flagged', r.isSubstitute, true)
+  expect('with sub → override cached', r.substitute?.substituteTeacherId, T2)
+}
+
+header('activeSubstitutesForDate: lists every override for a date')
+{
+  const db = dbOf([mkEntry({ id: 'e1' })])
+  db.timetableSubstitutes = [
+    mkSub({ timetableEntryId: 'e1', date: SUB_DATE }),
+    mkSub({ id: 's2', timetableEntryId: 'e1', date: SUB_DATE_2, day: 'fri' }),
+    mkSub({ id: 's3', timetableEntryId: 'e1', date: SUB_DATE }),
+  ]
+  const list = activeSubstitutesForDate(db, SID, SUB_DATE)
+  expect('count for date', list.length, 2)
+}
+
+header('substitutesForStaff: filters by substitute teacher + date range')
+{
+  const db = dbOf([mkEntry({ id: 'e1' })])
+  db.timetableSubstitutes = [
+    mkSub({ timetableEntryId: 'e1', date: SUB_DATE, substituteTeacherId: T2 }),
+    mkSub({ id: 's2', timetableEntryId: 'e1', date: SUB_DATE_2, substituteTeacherId: T2, day: 'fri' }),
+    mkSub({ id: 's3', timetableEntryId: 'e1', date: SUB_DATE, substituteTeacherId: T1 }),
+  ]
+  expect('all for T2', substitutesForStaff(db, SID, T2).length, 2)
+  expect('all for T1', substitutesForStaff(db, SID, T1).length, 1)
+  expect('T2 in range', substitutesForStaff(db, SID, T2, { from: SUB_DATE, to: SUB_DATE }).length, 1)
+  expect('T2 out of range', substitutesForStaff(db, SID, T2, { from: '2027-01-01' }).length, 0)
+}
+
+header('checkSubstituteConflict: rejects if sub already teaches another class in same period')
+{
+  const entry1 = mkEntry({ id: 'e1', teacherId: T1, day: 'thu', periodId: P1 })
+  const entry2 = mkEntry({ id: 'e2', teacherId: T2, classId: C2, sectionId: S1B, day: 'thu', periodId: P1 })
+  const db = dbOf([entry1, entry2])
+  // Assigning T2 as substitute for entry1 on Thursday = conflict (T2 already teaches entry2)
+  const conflict = checkSubstituteConflict(db, {
+    sessionId: SID,
+    timetableEntryId: 'e1',
+    date: SUB_DATE,
+    substituteTeacherId: T2,
+  })
+  expect('regular conflict detected', conflict !== null, true)
+}
+
+header('checkSubstituteConflict: rejects if sub already substituting another class same day')
+{
+  const entry1 = mkEntry({ id: 'e1', teacherId: T1, day: 'thu', periodId: P1 })
+  const entry2 = mkEntry({ id: 'e2', teacherId: T1, classId: C2, sectionId: S1B, day: 'thu', periodId: P2 })
+  const db = dbOf([entry1, entry2])
+  db.timetableSubstitutes = [
+    mkSub({ id: 's_prev', timetableEntryId: 'e2', date: SUB_DATE, day: 'thu', periodId: P2, substituteTeacherId: T2 }),
+  ]
+  // T2 already substituting entry2 on the same date — assigning T2 to entry1 should conflict
+  const conflict = checkSubstituteConflict(db, {
+    sessionId: SID,
+    timetableEntryId: 'e1',
+    date: SUB_DATE,
+    substituteTeacherId: T2,
+  })
+  expect('other-sub conflict detected', conflict !== null, true)
+}
+
+header('checkSubstituteConflict: passes when sub is free')
+{
+  const entry1 = mkEntry({ id: 'e1', teacherId: T1, day: 'thu', periodId: P1 })
+  const db = dbOf([entry1])
+  const conflict = checkSubstituteConflict(db, {
+    sessionId: SID,
+    timetableEntryId: 'e1',
+    date: SUB_DATE,
+    substituteTeacherId: T2,
+  })
+  expect('no conflict', conflict, null)
 }
 
 console.log(`\n${passed} passed, ${failed} failed`)

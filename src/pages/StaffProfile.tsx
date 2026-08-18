@@ -3,16 +3,17 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { Layout } from '@/components/Layout'
 import { Breadcrumb } from '@/components/Breadcrumb'
 import { Icon } from '@/components/Icons'
-import { useDB, useAuth, useAudit } from '@/store/useDB'
+import { useDB, useAuth, useAudit, useActiveSession } from '@/store/useDB'
 import { useToast } from '@/components/Toast'
 import { ConfirmDialog } from '@/components/Modal'
 import { fullName, formatDate, calcAge, fileSize } from '@/utils/format'
 import { printElement } from '@/utils/print'
 import { nowISO } from '@/utils/id'
-import type { Staff, StaffStatus, DB } from '@/types'
+import { toYMD, findSubstituteForEntry } from '@/utils/timetable'
+import type { Staff, StaffStatus, DB, TimetableEntry } from '@/types'
 import { store } from '@/store/db'
 
-type Tab = 'overview' | 'employment' | 'qualifications' | 'documents' | 'history' | 'audit'
+type Tab = 'overview' | 'employment' | 'timetable' | 'qualifications' | 'documents' | 'history' | 'audit'
 
 export default function StaffProfilePage() {
   const { id } = useParams<{ id: string }>()
@@ -299,7 +300,7 @@ export default function StaffProfilePage() {
       {/* Tabs */}
       <div className="card mb-4">
         <div className="border-b border-slate-200 px-2 flex flex-wrap">
-          {(['overview', 'employment', 'qualifications', 'documents', 'history', 'audit'] as Tab[]).map((t) => (
+          {(['overview', 'employment', 'timetable', 'qualifications', 'documents', 'history', 'audit'] as Tab[]).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
@@ -318,6 +319,7 @@ export default function StaffProfilePage() {
         <div className="p-4">
           {tab === 'overview' && <OverviewTab staff={staff} remarks={staff.remarks} classTeacherOf={classTeacherOf} sectionTeacherOf={sectionTeacherOf} />}
           {tab === 'employment' && <EmploymentTab staff={staff} />}
+          {tab === 'timetable' && <StaffTimetableTab staff={staff} />}
           {tab === 'qualifications' && <QualificationsTab staff={staff} />}
           {tab === 'documents' && <DocumentsTab staff={staff} />}
           {tab === 'history' && <HistoryTab staff={staff} />}
@@ -445,6 +447,7 @@ function labelOf(t: Tab) {
   return {
     overview: 'Overview',
     employment: 'Employment',
+    timetable: 'Timetable',
     qualifications: 'Qualifications & Experience',
     documents: 'Documents',
     history: 'Profile History',
@@ -487,6 +490,276 @@ function EmploymentTab(_props: { staff: Staff }) {
       See the <strong>EMPLOYMENT</strong> panel above for salary, bank and emergency contact. The Employment tab will be expanded with payroll history, leave balance and contract renewals in upcoming modules.
     </div>
   )
+}
+
+/**
+ * Staff Timetable tab — shows the staff member's weekly schedule from
+ * `db.timetable` (where they're the assigned teacher) AND any substitute
+ * sessions they're scheduled to take. Substitute rows are highlighted so
+ * the staff member can see "you normally don't teach this, but you're
+ * covering for someone on this date".
+ */
+const DAY_LABEL: Record<string, string> = {
+  mon: 'Monday', tue: 'Tuesday', wed: 'Wednesday', thu: 'Thursday',
+  fri: 'Friday', sat: 'Saturday', sun: 'Sunday',
+}
+
+function StaffTimetableTab({ staff }: { staff: Staff }) {
+  const db = useDB()
+  const active = useActiveSession()
+  const periods = useMemo(
+    () =>
+      active
+        ? db.periods
+            .filter((p) => p.sessionId === active.id && p.isActive)
+            .sort((a, b) => a.displayOrder - b.displayOrder)
+        : [],
+    [db.periods, active],
+  )
+  const workingDaySet = useMemo(() => {
+    if (!active) return new Set<string>()
+    const map = new Map<string, boolean>()
+    db.workingDays
+      .filter((w) => w.sessionId === active.id)
+      .forEach((w) => map.set(w.day, w.isWorking))
+    ;['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].forEach((d) => {
+      if (!map.has(d)) map.set(d, d !== 'sun')
+    })
+    return new Set(Array.from(map.entries()).filter(([_, v]) => v).map(([k]) => k))
+  }, [db.workingDays, active])
+  const visibleDays = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].filter((d) => workingDaySet.has(d))
+  const subjects = useMemo(
+    () => (active ? db.subjects.filter((s) => s.sessionId === active.id) : []),
+    [db.subjects, active],
+  )
+  const rooms = useMemo(
+    () => (active ? db.rooms.filter((r) => r.sessionId === active.id) : []),
+    [db.rooms, active],
+  )
+  /** Regular timetable slots where this staff is the assigned teacher. */
+  const ownEntries = useMemo(
+    () =>
+      active
+        ? db.timetable
+            .filter((e) => e.sessionId === active.id && e.teacherId === staff.id)
+            .sort((a, b) => {
+              const da = visibleDays.indexOf(a.day)
+              const db_ = visibleDays.indexOf(b.day)
+              if (da !== db_) return da - db_
+              const pa = periods.find((p) => p.id === a.periodId)?.displayOrder ?? 99
+              const pb = periods.find((p) => p.id === b.periodId)?.displayOrder ?? 99
+              return pa - pb
+            })
+        : [],
+    [db.timetable, active, staff.id, visibleDays, periods],
+  )
+  /** Substitute slots — sessions where this staff is covering for another teacher. */
+  const substituteEntries = useMemo(
+    () =>
+      active
+        ? (db.timetableSubstitutes ?? [])
+            .filter((s) => s.sessionId === active.id && s.substituteTeacherId === staff.id)
+            .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+        : [],
+    [db.timetableSubstitutes, active, staff.id],
+  )
+  const todayYmd = useMemo(() => toYMD(new Date()), [])
+
+  // Build a per-day×period grid for the weekly view
+  const grid = new Map<string, TimetableEntry>()
+  ownEntries.forEach((e) => grid.set(`${e.day}__${e.periodId}`, e))
+
+  return (
+    <div className="space-y-4">
+      {/* Summary tiles */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+        <Tile label="Weekly periods" value={ownEntries.length} accent="text-brand-700" />
+        <Tile
+          label="Teaching days / week"
+          value={new Set(ownEntries.map((e) => e.day)).size}
+          accent="text-emerald-700"
+        />
+        <Tile
+          label="Distinct subjects"
+          value={new Set(ownEntries.map((e) => e.subjectId).filter(Boolean)).size}
+          accent="text-violet-700"
+        />
+        <Tile
+          label="Substitute sessions"
+          value={substituteEntries.length}
+          accent="text-amber-700"
+        />
+      </div>
+
+      {/* Weekly grid */}
+      <div>
+        <h3 className="text-sm font-semibold text-slate-700 mb-2">Weekly schedule</h3>
+        {ownEntries.length === 0 ? (
+          <p className="text-sm text-slate-500">Not assigned to any class this session.</p>
+        ) : (
+          <div className="overflow-x-auto rounded border border-slate-200">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th className="bg-slate-50">Day / Period</th>
+                  {periods.map((p) => (
+                    <th
+                      key={p.id}
+                      className={p.type === 'teaching' ? '' : 'bg-amber-50'}
+                    >
+                      <div className="text-xs">
+                        <div className="font-semibold">{p.name}</div>
+                        <div className="text-slate-400 font-normal">
+                          {p.startTime}–{p.endTime}
+                        </div>
+                      </div>
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {visibleDays.map((d) => (
+                  <tr key={d}>
+                    <td className="font-medium text-sm bg-slate-50">{DAY_LABEL[d]}</td>
+                    {periods.map((p) => {
+                      if (p.type !== 'teaching') {
+                        return (
+                          <td
+                            key={p.id}
+                            className="bg-amber-50 text-center text-xs text-amber-700 font-medium"
+                          >
+                            {p.name.toUpperCase()}
+                          </td>
+                        )
+                      }
+                      const cell = grid.get(`${d}__${p.id}`)
+                      const subj = cell?.subjectId ? subjects.find((s) => s.id === cell.subjectId) : null
+                      const cls = cell ? db.classes.find((c) => c.id === cell.classId) : null
+                      const sec = cell ? db.sections.find((s) => s.id === cell.sectionId) : null
+                      const room = cell?.roomId ? rooms.find((r) => r.id === cell.roomId) : null
+                      // Show a substitute badge if a substitute is configured for the
+                      // next occurrence of this (day, period).
+                      const sub = cell ? findSubstituteForEntry(db, cell.id, nextOccurrenceYmdOf(d)) : null
+                      return (
+                        <td key={p.id} className="align-top">
+                          {cell ? (
+                            <div
+                              className={
+                                'text-xs rounded border p-1 ' +
+                                (sub
+                                  ? 'border-amber-300 bg-amber-50/40'
+                                  : 'border-slate-200')
+                              }
+                            >
+                              <div className="font-semibold">{subj?.name ?? '—'}</div>
+                              <div className="text-slate-600">
+                                {cls?.name ?? '—'}/Section {sec?.name ?? '—'}
+                              </div>
+                              {room && <div className="text-violet-600">📍 {room.name}</div>}
+                              {sub && (
+                                <div className="text-amber-700 mt-0.5">
+                                  ⤳ Sub: on {sub.date}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-slate-300 text-xs">—</span>
+                          )}
+                        </td>
+                      )
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Substitute assignments — sessions this staff is covering */}
+      <div>
+        <h3 className="text-sm font-semibold text-slate-700 mb-2">Substitute sessions</h3>
+        {substituteEntries.length === 0 ? (
+          <p className="text-sm text-slate-500">No substitute sessions assigned.</p>
+        ) : (
+          <div className="overflow-x-auto rounded border border-slate-200">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Day / Period</th>
+                  <th>Class / Section</th>
+                  <th>Subject</th>
+                  <th>Original Teacher</th>
+                  <th>Reason</th>
+                </tr>
+              </thead>
+              <tbody>
+                {substituteEntries.map((s) => {
+                  const p = periods.find((pp) => pp.id === s.periodId)
+                  const cls = db.classes.find((c) => c.id === s.classId)
+                  const sec = db.sections.find((sx) => sx.id === s.sectionId)
+                  const subj = subjects.find((sub) => sub.id === s.subjectId)
+                  const orig = db.staff.find((t) => t.id === s.originalTeacherId)
+                  return (
+                    <tr
+                      key={s.id}
+                      className={s.date === todayYmd ? 'bg-amber-50/40' : ''}
+                    >
+                      <td className="font-mono text-xs whitespace-nowrap">
+                        {s.date}
+                        {s.date === todayYmd && (
+                          <span className="ml-1 badge-amber">Today</span>
+                        )}
+                      </td>
+                      <td className="text-sm whitespace-nowrap">
+                        {DAY_LABEL[s.day] ?? s.day} · {p?.name ?? '—'}{' '}
+                        <span className="text-slate-400 text-xs">
+                          ({p?.startTime ?? ''}–{p?.endTime ?? ''})
+                        </span>
+                      </td>
+                      <td className="text-sm">
+                        {cls?.name ?? '—'}/Section {sec?.name ?? '—'}
+                      </td>
+                      <td className="text-sm">{subj?.name ?? '—'}</td>
+                      <td className="text-sm text-slate-600">
+                        {orig ? `${orig.firstName} ${orig.lastName}` : '—'}
+                      </td>
+                      <td className="text-sm">{s.reason ?? '—'}</td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function Tile({ label, value, accent }: { label: string; value: any; accent?: string }) {
+  return (
+    <div className="rounded border border-slate-200 bg-white p-2 px-3">
+      <div className="text-[10px] uppercase text-slate-500">{label}</div>
+      <div className={'font-semibold ' + (accent ?? 'text-slate-800')}>{value}</div>
+    </div>
+  )
+}
+
+/** Local helper: next yyyy-mm-dd for a given day of the week (from today). */
+function nextOccurrenceYmdOf(day: string): string {
+  const map: Record<string, number> = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 }
+  const today = new Date()
+  const cur = today.getDay()
+  const target = map[day] ?? 0
+  const diff = (target - cur + 7) % 7
+  const d = new Date(today)
+  d.setDate(d.getDate() + diff)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const dd = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${dd}`
 }
 
 function QualificationsTab({ staff }: { staff: Staff }) {

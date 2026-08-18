@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Layout } from '@/components/Layout'
 import { Icon } from '@/components/Icons'
 import { Modal } from '@/components/Modal'
@@ -8,12 +8,20 @@ import { Field, Select } from '@/components/Field'
 import { uid, nowISO } from '@/utils/id'
 import { store } from '@/store/db'
 import { printElement } from '@/utils/print'
-import { firstConflict } from '@/utils/timetable'
+import {
+  firstConflict,
+  toYMD,
+  dayOfWeekFromYMD,
+  findSubstituteForEntry,
+  resolveTeacherForDate,
+  checkSubstituteConflict,
+} from '@/utils/timetable'
 import type {
   Period,
   PeriodType,
   DayOfWeek,
   TimetableEntry,
+  TimetableSubstitute,
   Room,
   WorkingDayConfig,
   DB,
@@ -38,13 +46,30 @@ const PERIOD_TYPES: { value: PeriodType; label: string; color: string; bg: strin
 
 const DEFAULT_DAYS: DayOfWeek[] = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat']
 
+/**
+ * For a recurring weekly slot, return the yyyy-mm-dd of its *next* occurrence
+ * from today. If today matches the requested day, return today. We use this
+ * when the admin clicks the "⤳" button on a grid cell to pre-fill the
+ * substitute date — most often the next time the class runs.
+ */
+function nextOccurrenceYmd(day: DayOfWeek): string {
+  const map: Record<DayOfWeek, number> = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 }
+  const today = new Date()
+  const cur = today.getDay()
+  const target = map[day]
+  const diff = (target - cur + 7) % 7
+  const d = new Date(today)
+  d.setDate(d.getDate() + diff)
+  return toYMD(d)
+}
+
 export default function TimetablePage() {
   const db = useDB()
   const active = useActiveSession()
   const audit = useAudit()
   const toast = useToast()
   const { user } = useAuth()
-  const [view, setView] = useState<'class' | 'teacher' | 'rooms'>('class')
+  const [view, setView] = useState<'class' | 'teacher' | 'rooms' | 'substitutes'>('class')
   const [classId, setClassId] = useState('')
   const [sectionId, setSectionId] = useState('')
   const [teacherId, setTeacherId] = useState('')
@@ -54,6 +79,8 @@ export default function TimetablePage() {
   const [entryModal, setEntryModal] = useState<{ day: DayOfWeek; periodId: string; existing: TimetableEntry | null } | null>(null)
   const [copyOpen, setCopyOpen] = useState(false)
   const [dashboardOpen, setDashboardOpen] = useState(true)
+  /** When set, opens the Substitute modal pre-bound to this entry on this date. */
+  const [substituteModal, setSubstituteModal] = useState<{ entryId: string; date: string } | null>(null)
 
   // Auto-pick
   useMemo(() => {
@@ -112,17 +139,27 @@ export default function TimetablePage() {
     [db.classSubjects, active, classId],
   )
 
-  // Fallback: if no classSubjects are mapped for this class, surface all active
-  // session subjects so the dropdown is never empty. The first time a teacher
-  // picks one, we'll auto-create the ClassSubject mapping on save.
+  /**
+   * ALWAYS surface every active session subject in the dropdown — not just
+   * the ones already mapped to this class.
+   *
+   * Rationale: the user needs to be able to pick ANY subject for ANY
+   * period (and re-pick the same subject for multiple periods in the
+   * same day). Limiting the dropdown to `classSubjects` would hide every
+   * other subject after the first mapping was created, which is exactly
+   * the bug that was reported. The class-subject mapping is purely a
+   * convenience (it carries the default teacher) — the dropdown itself
+   * must stay comprehensive.
+   *
+   * We attach the existing ClassSubject mapping when present so the
+   * EntryEditModal can show a "(not yet mapped)" hint for unmapped ones
+   * and pre-fill the teacher from the mapping when one exists.
+   */
   const availableSubjects = useMemo(() => {
-    if (classSubjects.length > 0) {
-      return classSubjects
-        .map((cs) => ({ cs, subject: subjects.find((s) => s.id === cs.subjectId) }))
-        .filter((x) => x.subject)
-    }
-    // No mapping yet — fall back to all active session subjects
-    return subjects.map((s) => ({ cs: null as any, subject: s }))
+    return subjects.map((s) => ({
+      cs: classSubjects.find((cs) => cs.subjectId === s.id) ?? null,
+      subject: s,
+    }))
   }, [classSubjects, subjects])
 
   const rooms = useMemo(
@@ -146,8 +183,20 @@ export default function TimetablePage() {
         (e) => e.sessionId === active.id && e.classId === classId && e.sectionId === sectionId && e.roomId,
       )
     }
+    if (view === 'substitutes') {
+      // The substitutes view shows a per-day list — entries are loaded in the
+      // dedicated SubstitutesView block below; return empty here so the grid
+      // is hidden.
+      return [] as TimetableEntry[]
+    }
     return [] as TimetableEntry[]
   }, [db.timetable, active, view, classId, sectionId, teacherId])
+
+  /** All substitute overrides for the active session (used by the Substitutes view). */
+  const allSessionSubstitutes = useMemo(
+    () => (active ? (db.timetableSubstitutes ?? []).filter((s) => s.sessionId === active.id) : []),
+    [db.timetableSubstitutes, active],
+  )
 
   // Build grid: day × period → entry
   const grid = useMemo(() => {
@@ -295,6 +344,118 @@ export default function TimetablePage() {
     toast.push('Entry deleted', 'success')
   }
 
+  /**
+   * Assign (or replace) a substitute teacher for `entry` on `date`.
+   * Existing substitute for the same (entry, date) is updated in-place so
+   * audits stay clean and there's only ever one effective override per
+   * (entry, date) pair.
+   */
+  function saveSubstitute(args: {
+    entry: TimetableEntry
+    date: string
+    substituteTeacherId: string
+    reason?: string
+    remarks?: string
+  }) {
+    if (!active) return
+    const conflict = checkSubstituteConflict(db, {
+      sessionId: active.id,
+      timetableEntryId: args.entry.id,
+      date: args.date,
+      substituteTeacherId: args.substituteTeacherId,
+    })
+    if (conflict) {
+      toast.push(conflict, 'error')
+      return
+    }
+    const existing = findSubstituteForEntry(db, args.entry.id, args.date)
+    const day = dayOfWeekFromYMD(args.date)
+    if (existing) {
+      store.setState((s: DB) => ({
+        ...s,
+        timetableSubstitutes: (s.timetableSubstitutes ?? []).map((x) =>
+          x.id === existing.id
+            ? {
+                ...x,
+                substituteTeacherId: args.substituteTeacherId,
+                reason: args.reason,
+                remarks: args.remarks,
+                updatedAt: nowISO(),
+              }
+            : x,
+        ),
+      }))
+      audit.log(
+        {
+          action: 'update',
+          entity: 'timetable_substitute',
+          entityId: existing.id,
+          entityLabel: `${args.date}-${args.entry.day}-${args.entry.periodId}`,
+          description: `Updated substitute teacher for ${args.date}`,
+        },
+        user,
+      )
+      toast.push('Substitute updated', 'success')
+    } else {
+      const id = uid('subs')
+      store.setState((s: DB) => ({
+        ...s,
+        timetableSubstitutes: [
+          ...(s.timetableSubstitutes ?? []),
+          {
+            id,
+            sessionId: active.id,
+            timetableEntryId: args.entry.id,
+            date: args.date,
+            day,
+            classId: args.entry.classId,
+            sectionId: args.entry.sectionId,
+            periodId: args.entry.periodId,
+            subjectId: args.entry.subjectId,
+            originalTeacherId: args.entry.teacherId,
+            substituteTeacherId: args.substituteTeacherId,
+            reason: args.reason,
+            remarks: args.remarks,
+            createdAt: nowISO(),
+            updatedAt: nowISO(),
+            createdBy: user?.id,
+          },
+        ],
+      }))
+      audit.log(
+        {
+          action: 'create',
+          entity: 'timetable_substitute',
+          entityId: id,
+          entityLabel: `${args.date}-${day}-${args.entry.periodId}`,
+          description: `Assigned substitute teacher for ${args.date}`,
+        },
+        user,
+      )
+      toast.push('Substitute assigned', 'success')
+    }
+    setSubstituteModal(null)
+  }
+
+  function removeSubstitute(sub: TimetableSubstitute) {
+    if (!confirm('Remove this substitute assignment?')) return
+    store.setState((s: DB) => ({
+      ...s,
+      timetableSubstitutes: (s.timetableSubstitutes ?? []).filter((x) => x.id !== sub.id),
+    }))
+    audit.log(
+      {
+        action: 'delete',
+        entity: 'timetable_substitute',
+        entityId: sub.id,
+        entityLabel: `${sub.date}-${sub.day}-${sub.periodId}`,
+        description: `Removed substitute for ${sub.date}`,
+      },
+      user,
+    )
+    toast.push('Substitute removed', 'success')
+  }
+
   function clearClassTimetable() {
     if (!active || !classId || !sectionId) return
     if (!confirm(`Remove ALL timetable entries for ${db.classes.find((c) => c.id === classId)?.name} / ${db.sections.find((s) => s.id === sectionId)?.name}?`)) return
@@ -405,6 +566,8 @@ export default function TimetablePage() {
     const dayIdx = new Date().getDay() // 0=Sun, 1=Mon, ... 6=Sat
     return ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][dayIdx] as DayOfWeek
   })()
+  /** yyyy-mm-dd of today, used for resolving substitute teachers in the dashboard. */
+  const todayYmd = useMemo(() => toYMD(new Date()), [])
   const todayEntries = useMemo(() => {
     if (!active) return [] as TimetableEntry[]
     if (view === 'class' && classId && sectionId) {
@@ -503,13 +666,23 @@ export default function TimetablePage() {
                 {todayEntries.map((e) => {
                   const p = sessionPeriods.find((pp) => pp.id === e.periodId)
                   const subj = subjects.find((s) => s.id === e.subjectId)
-                  const tch = teachingStaff.find((t) => t.id === e.teacherId)
+                  const resolved = resolveTeacherForDate(db, e, todayYmd)
+                  const tch = resolved.teacherId ? teachingStaff.find((t) => t.id === resolved.teacherId) : null
+                  const origTch = e.teacherId ? teachingStaff.find((t) => t.id === e.teacherId) : null
                   const clsL = db.classes.find((c) => c.id === e.classId)
                   const secL = db.sections.find((s) => s.id === e.sectionId)
                   const room = rooms.find((r) => r.id === e.roomId)
                   if (p?.type !== 'teaching') return null
                   return (
-                    <div key={e.id} className="rounded border border-slate-200 p-2 bg-white">
+                    <div
+                      key={e.id}
+                      className={
+                        'rounded border p-2 ' +
+                        (resolved.isSubstitute
+                          ? 'border-amber-300 bg-amber-50'
+                          : 'border-slate-200 bg-white')
+                      }
+                    >
                       <div className="font-mono text-[10px] text-slate-500">{p.startTime}–{p.endTime} · {p.name}</div>
                       <div className="font-semibold text-slate-800">{subj?.name ?? '—'}</div>
                       <div className="text-slate-600">
@@ -519,6 +692,11 @@ export default function TimetablePage() {
                           <span>{tch ? `${tch.firstName} ${tch.lastName}` : '—'}</span>
                         )}
                       </div>
+                      {resolved.isSubstitute && (
+                        <div className="text-[10px] text-amber-700 mt-0.5">
+                          ⤳ substitute (orig: {origTch ? `${origTch.firstName} ${origTch.lastName}` : '—'})
+                        </div>
+                      )}
                       {room && <div className="text-slate-500">📍 {room.name}</div>}
                     </div>
                   )
@@ -543,6 +721,7 @@ export default function TimetablePage() {
               <option value="class">By class / section</option>
               <option value="teacher">By teacher</option>
               <option value="rooms">Class with rooms</option>
+              <option value="substitutes">Substitutes</option>
             </Select>
           </div>
           {(view === 'class' || view === 'rooms') && (
@@ -647,6 +826,10 @@ export default function TimetablePage() {
                     const tch = cell?.teacherId ? teachingStaff.find((t) => t.id === cell.teacherId) : null
                     const room = cell?.roomId ? rooms.find((r) => r.id === cell.roomId) : null
                     const matchesSearch = !search || (subj && subj.name.toLowerCase().includes(search.toLowerCase())) || (tch && (tch.firstName + ' ' + tch.lastName).toLowerCase().includes(search.toLowerCase())) || (room && room.name.toLowerCase().includes(search.toLowerCase()))
+                    // Show a "Substitute on date" badge if a substitute is
+                    // configured for the upcoming occurrence of this (day, period)
+                    // — we use the next-occurrence date based on today.
+                    const subForEntry = cell ? findSubstituteForEntry(db, cell.id, nextOccurrenceYmd(d.value)) : null
                     return (
                       <td key={p.id} className="align-top p-1">
                         {cell ? (
@@ -654,15 +837,27 @@ export default function TimetablePage() {
                             className={
                               'rounded border p-1.5 group ' +
                               (matchesSearch ? 'ring-2 ring-brand-300 ' : '') +
-                              'border-slate-200 bg-white'
+                              (subForEntry ? 'border-amber-300 bg-amber-50/50 ' : 'border-slate-200 bg-white')
                             }
                           >
                             <div className="font-semibold text-xs text-slate-800 truncate">
                               {subj?.name ?? '—'}
                             </div>
-                            <div className="text-[10px] text-slate-600 truncate">
-                              {tch ? `${tch.firstName} ${tch.lastName}` : '— no teacher —'}
-                            </div>
+                            {subForEntry ? (
+                              <>
+                                <div className="text-[10px] text-amber-700 truncate font-medium">
+                                  ⤳ {teachingStaff.find((t) => t.id === subForEntry.substituteTeacherId)?.firstName ?? '—'}{' '}
+                                  {teachingStaff.find((t) => t.id === subForEntry.substituteTeacherId)?.lastName ?? ''}
+                                </div>
+                                <div className="text-[9px] text-slate-500 truncate">
+                                  orig: {tch ? `${tch.firstName} ${tch.lastName}` : '—'}
+                                </div>
+                              </>
+                            ) : (
+                              <div className="text-[10px] text-slate-600 truncate">
+                                {tch ? `${tch.firstName} ${tch.lastName}` : '— no teacher —'}
+                              </div>
+                            )}
                             {room && (
                               <div className="text-[10px] text-violet-600 truncate">📍 {room.name}</div>
                             )}
@@ -675,6 +870,15 @@ export default function TimetablePage() {
                                 >
                                   <Icon.Edit />
                                 </button>
+                                {cell.teacherId && (
+                                  <button
+                                    className="btn-ghost btn-sm text-amber-600 text-xs px-1 py-0.5"
+                                    onClick={() => setSubstituteModal({ entryId: cell.id, date: nextOccurrenceYmd(d.value) })}
+                                    title="Set substitute teacher for next occurrence"
+                                  >
+                                    ⤳
+                                  </button>
+                                )}
                                 <button
                                   className="btn-ghost btn-sm text-rose-600 text-xs px-1 py-0.5"
                                   onClick={() => deleteEntry(cell)}
@@ -769,6 +973,33 @@ export default function TimetablePage() {
         />
       )}
 
+      {/* Substitute assignment modal */}
+      {substituteModal && active && (
+        <SubstituteModal
+          entry={db.timetable.find((e) => e.id === substituteModal.entryId) ?? null}
+          date={substituteModal.date}
+          teachingStaff={teachingStaff}
+          subjects={subjects}
+          onClose={() => setSubstituteModal(null)}
+          onSave={saveSubstitute}
+        />
+      )}
+
+      {/* Substitutes full-page view */}
+      {view === 'substitutes' && active && (
+        <SubstitutesView
+          substitutes={allSessionSubstitutes}
+          entries={db.timetable}
+          teachingStaff={teachingStaff}
+          subjects={subjects}
+          classes={db.classes}
+          sections={db.sections}
+          periods={sessionPeriods}
+          onAdd={(entryId, date) => setSubstituteModal({ entryId, date })}
+          onRemove={removeSubstitute}
+        />
+      )}
+
       {/* Print view */}
       <div className="hidden print:block" id="timetable-print">
         {active && (cls || teacher) && (
@@ -784,7 +1015,7 @@ export default function TimetablePage() {
             subjects={subjects}
             teachingStaff={teachingStaff}
             rooms={rooms}
-            view={view}
+            view={view === 'substitutes' ? 'class' : view}
           />
         )}
       </div>
@@ -1051,19 +1282,28 @@ function EntryEditModal({
   const [roomId, setRoomId] = useState(existing?.roomId ?? defaultRoomId ?? '')
   const [notes, setNotes] = useState(existing?.notes ?? '')
 
-  const period = useMemo(
-    () => null,
-    [periodId],
-  )
-  void period
-
-  // Pre-fill teacher from class subject mapping
-  useMemo(() => {
-    if (!existing && subjectId) {
-      const cs = classSubjects.find((c) => c.subjectId === subjectId)
-      if (cs?.teacherId) setTeacherId(cs.teacherId)
+  // Pre-fill teacher from class-subject mapping when the subject changes.
+  // Only runs for new entries (existing entries keep their saved teacher
+  // until the admin explicitly changes it). This is a useEffect (not a
+  // useMemo with a side-effect) so the side effect is well-defined and
+  // runs on every meaningful change.
+  useEffect(() => {
+    if (existing) return
+    if (!subjectId) return
+    const cs = classSubjects.find((c) => c.subjectId === subjectId)
+    if (cs?.teacherId) {
+      setTeacherId(cs.teacherId)
     }
-  }, [subjectId])
+  }, [subjectId, classSubjects, existing])
+
+  // Sorted copy so the dropdown is stable + scannable.
+  const sortedAvailableSubjects = useMemo(
+    () =>
+      [...availableSubjects]
+        .filter((x) => x.subject)
+        .sort((a, b) => a.subject.name.localeCompare(b.subject.name)),
+    [availableSubjects],
+  )
 
   return (
     <Modal
@@ -1085,15 +1325,11 @@ function EntryEditModal({
         <Field label="Subject" htmlFor="e-sub">
           <select id="e-sub" className="input" value={subjectId} onChange={(e) => setSubjectId(e.target.value)}>
             <option value="">— Select subject —</option>
-            {availableSubjects.map(({ cs, subject }) => {
-              const s = subject
-              if (!s) return null
-              return (
-                <option key={s.id} value={s.id}>
-                  {s.name} ({s.code}){!cs ? ' · not yet mapped' : ''}
-                </option>
-              )
-            })}
+            {sortedAvailableSubjects.map(({ cs, subject }) => (
+              <option key={subject.id} value={subject.id}>
+                {subject.name} ({subject.code}){!cs ? ' · not yet mapped' : ''}
+              </option>
+            ))}
           </select>
         </Field>
         <Field label="Teacher" htmlFor="e-tch">
@@ -1275,6 +1511,362 @@ function CopyTimetableModal({
         )}
       </div>
     </Modal>
+  )
+}
+
+// ----- Substitute teacher modal -----
+// Assigns a substitute teacher to a specific TimetableEntry on a specific date.
+// The original teacher + subject/class/section are read off the entry; the admin
+// only needs to pick the substitute teacher, the date, and a reason.
+function SubstituteModal({
+  entry,
+  date: initialDate,
+  teachingStaff,
+  subjects,
+  onClose,
+  onSave,
+}: {
+  entry: TimetableEntry | null
+  date: string
+  teachingStaff: any[]
+  subjects: any[]
+  onClose: () => void
+  onSave: (args: {
+    entry: TimetableEntry
+    date: string
+    substituteTeacherId: string
+    reason?: string
+    remarks?: string
+  }) => void
+}) {
+  const db = useDB()
+  const existing = useMemo(
+    () => (entry ? findSubstituteForEntry(db, entry.id, initialDate) : null),
+    [db, entry, initialDate],
+  )
+  const [date, setDate] = useState(initialDate)
+  const [substituteTeacherId, setSubstituteTeacherId] = useState(existing?.substituteTeacherId ?? entry?.teacherId ?? '')
+  const [reason, setReason] = useState(existing?.reason ?? '')
+  const [remarks, setRemarks] = useState(existing?.remarks ?? '')
+
+  if (!entry) {
+    return (
+      <Modal open={true} onClose={onClose} title="Set Substitute Teacher" size="md">
+        <p className="text-sm text-slate-600">Timetable entry not found.</p>
+      </Modal>
+    )
+  }
+  const cls = db.classes.find((c) => c.id === entry.classId)
+  const sec = db.sections.find((s) => s.id === entry.sectionId)
+  const subj = subjects.find((s) => s.id === entry.subjectId)
+  const period = db.periods.find((p) => p.id === entry.periodId)
+  const origTeacher = teachingStaff.find((t) => t.id === entry.teacherId)
+  const day = dayOfWeekFromYMD(date)
+  const dayMatch = day === entry.day
+
+  // Filter substitute options: active staff excluding the original teacher
+  const subOptions = teachingStaff.filter((t) => t.status === 'active' && t.id !== entry.teacherId)
+
+  function submit() {
+    if (!entry) return
+    if (!substituteTeacherId) return
+    onSave({ entry, date, substituteTeacherId, reason: reason || undefined, remarks: remarks || undefined })
+  }
+
+  return (
+    <Modal
+      open={true}
+      onClose={onClose}
+      title={existing ? 'Edit Substitute Teacher' : 'Set Substitute Teacher'}
+      description={`${cls?.name ?? '—'} / ${sec?.name ?? '—'} · ${subj?.name ?? '—'} · ${period?.name ?? '—'}`}
+      size="md"
+      footer={
+        <>
+          <button className="btn-secondary" onClick={onClose}>Cancel</button>
+          <button
+            className="btn-primary"
+            onClick={submit}
+            disabled={!substituteTeacherId || !dayMatch}
+            title={!dayMatch ? `Selected date is a ${DAY_LABELS.find(d => d.value === day)?.label}, but the slot runs on ${DAY_LABELS.find(d => d.value === entry.day)?.label}.` : undefined}
+          >
+            <Icon.Check /> {existing ? 'Update' : 'Assign'} Substitute
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <div className="rounded border border-slate-200 bg-slate-50 p-3 text-sm">
+          <div className="text-[10px] uppercase text-slate-500">Original assignment</div>
+          <div className="font-medium">
+            {subj?.name ?? '—'} · {cls?.name}/{sec?.name} ·{' '}
+            {DAY_LABELS.find((d) => d.value === entry.day)?.label} · {period?.name}
+          </div>
+          <div className="text-xs text-slate-500">
+            Original teacher:{' '}
+            <span className="font-medium">
+              {origTeacher ? `${origTeacher.firstName} ${origTeacher.lastName}` : '— unassigned —'}
+            </span>
+          </div>
+        </div>
+        <Field label="Date" htmlFor="sb-date" required>
+          <input
+            id="sb-date"
+            type="date"
+            className="input"
+            value={date}
+            onChange={(e) => setDate(e.target.value)}
+          />
+          {!dayMatch && (
+            <p className="text-xs text-amber-700 mt-1">
+              ⚠ The recurring slot runs on{' '}
+              {DAY_LABELS.find((d) => d.value === entry.day)?.label}s, but you picked a{' '}
+              {DAY_LABELS.find((d) => d.value === day)?.label}. The substitute will be saved but won't match any class — please pick a{' '}
+              {DAY_LABELS.find((d) => d.value === entry.day)?.label}.
+            </p>
+          )}
+        </Field>
+        <Field label="Substitute Teacher" htmlFor="sb-tch" required>
+          <select
+            id="sb-tch"
+            className="input"
+            value={substituteTeacherId}
+            onChange={(e) => setSubstituteTeacherId(e.target.value)}
+          >
+            <option value="">— Select substitute —</option>
+            {subOptions.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.firstName} {t.lastName} ({t.employeeId})
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Reason" htmlFor="sb-rsn">
+          <select
+            id="sb-rsn"
+            className="input"
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+          >
+            <option value="">— Select reason —</option>
+            <option value="Sick leave">Sick leave</option>
+            <option value="Casual leave">Casual leave</option>
+            <option value="Earned leave">Earned leave</option>
+            <option value="Training">Training / Workshop</option>
+            <option value="Off-duty">Off-duty</option>
+            <option value="Meeting">Official meeting</option>
+            <option value="Other">Other</option>
+          </select>
+        </Field>
+        <Field label="Remarks" htmlFor="sb-rmk">
+          <textarea
+            id="sb-rmk"
+            className="input min-h-[50px]"
+            value={remarks}
+            onChange={(e) => setRemarks(e.target.value)}
+            placeholder="Optional notes (handover, topic to cover, etc.)"
+          />
+        </Field>
+      </div>
+    </Modal>
+  )
+}
+
+// ----- Substitutes full-page view -----
+// Lists every substitute override for the active session, grouped by date.
+// Admin can add a new substitute (choosing class / section / period from the
+// base timetable) or remove an existing one.
+function SubstitutesView({
+  substitutes,
+  entries,
+  teachingStaff,
+  subjects,
+  classes,
+  sections,
+  periods,
+  onAdd,
+  onRemove,
+}: {
+  substitutes: TimetableSubstitute[]
+  entries: TimetableEntry[]
+  teachingStaff: any[]
+  subjects: any[]
+  classes: any[]
+  sections: any[]
+  periods: Period[]
+  onAdd: (entryId: string, date: string) => void
+  onRemove: (s: TimetableSubstitute) => void
+}) {
+  const [filter, setFilter] = useState<'all' | 'upcoming' | 'past'>('upcoming')
+  const [date, setDate] = useState(toYMD(new Date()))
+  const [entryId, setEntryId] = useState('')
+
+  const todayYmd = toYMD(new Date())
+  const sorted = useMemo(() => {
+    return [...substitutes].sort((a, b) => {
+      if (a.date !== b.date) return a.date < b.date ? -1 : 1
+      const pa = periods.find((p) => p.id === a.periodId)?.displayOrder ?? 99
+      const pb = periods.find((p) => p.id === b.periodId)?.displayOrder ?? 99
+      return pa - pb
+    })
+  }, [substitutes, periods])
+  const filtered = useMemo(() => {
+    if (filter === 'upcoming') return sorted.filter((s) => s.date >= todayYmd)
+    if (filter === 'past') return sorted.filter((s) => s.date < todayYmd)
+    return sorted
+  }, [sorted, filter, todayYmd])
+
+  // Entries grouped by class+section for the "Add substitute" picker
+  const grouped = useMemo(() => {
+    const m = new Map<string, { cls: any; sec: any; entries: TimetableEntry[] }>()
+    entries.forEach((e) => {
+      const k = `${e.classId}__${e.sectionId}`
+      const cls = classes.find((c) => c.id === e.classId)
+      const sec = sections.find((s) => s.id === e.sectionId)
+      if (!m.has(k)) m.set(k, { cls, sec, entries: [] })
+      m.get(k)!.entries.push(e)
+    })
+    return Array.from(m.entries())
+  }, [entries, classes, sections])
+
+  function handleAdd() {
+    if (!entryId || !date) return
+    onAdd(entryId, date)
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Quick add */}
+      <div className="card card-pad">
+        <h3 className="text-sm font-semibold text-slate-700 mb-2">Assign a new substitute</h3>
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+          <Field label="Date" htmlFor="sv-date" required>
+            <input id="sv-date" type="date" className="input" value={date} onChange={(e) => setDate(e.target.value)} />
+          </Field>
+          <div className="md:col-span-2">
+            <Field label="Timetable slot" htmlFor="sv-entry" required>
+              <select id="sv-entry" className="input" value={entryId} onChange={(e) => setEntryId(e.target.value)}>
+                <option value="">— Select a class / section / period slot —</option>
+                {grouped.map(([k, g]) => (
+                  <optgroup key={k} label={`${g.cls?.name ?? '—'} / Section ${g.sec?.name ?? '—'}`}>
+                    {g.entries
+                      .slice()
+                      .sort((a, b) => {
+                        const da = DAY_LABELS.findIndex((d) => d.value === a.day)
+                        const db = DAY_LABELS.findIndex((d) => d.value === b.day)
+                        if (da !== db) return da - db
+                        const pa = periods.find((p) => p.id === a.periodId)?.displayOrder ?? 99
+                        const pb = periods.find((p) => p.id === b.periodId)?.displayOrder ?? 99
+                        return pa - pb
+                      })
+                      .map((e) => {
+                        const p = periods.find((pp) => pp.id === e.periodId)
+                        const subj = subjects.find((s) => s.id === e.subjectId)
+                        return (
+                          <option key={e.id} value={e.id}>
+                            {DAY_LABELS.find((d) => d.value === e.day)?.label} · {p?.name ?? '—'} ·{' '}
+                            {subj?.name ?? '—'} {e.teacherId ? `· ${teachingStaff.find((t) => t.id === e.teacherId)?.firstName ?? ''}` : ''}
+                          </option>
+                        )
+                      })}
+                  </optgroup>
+                ))}
+              </select>
+            </Field>
+          </div>
+          <div className="flex items-end">
+            <button className="btn-primary w-full" onClick={handleAdd} disabled={!entryId || !date}>
+              <Icon.Plus /> Set Substitute
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Filters */}
+      <div className="card card-pad flex flex-wrap items-center gap-2">
+        <span className="text-sm font-medium text-slate-700 mr-2">Filter:</span>
+        {(['upcoming', 'past', 'all'] as const).map((f) => (
+          <button
+            key={f}
+            className={filter === f ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'}
+            onClick={() => setFilter(f)}
+          >
+            {f === 'upcoming' ? 'Upcoming & Today' : f === 'past' ? 'Past' : 'All'}
+          </button>
+        ))}
+        <span className="ml-auto text-xs text-slate-500">{filtered.length} record(s)</span>
+      </div>
+
+      {/* List */}
+      <div className="card card-pad overflow-x-auto">
+        {filtered.length === 0 ? (
+          <p className="text-sm text-slate-500 text-center py-4">
+            No substitute assignments in this view.{' '}
+            <span className="text-slate-400">Use the form above to add one.</span>
+          </p>
+        ) : (
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Day / Period</th>
+                <th>Class / Section</th>
+                <th>Subject</th>
+                <th>Original Teacher</th>
+                <th>Substitute Teacher</th>
+                <th>Reason</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((s) => {
+                const p = periods.find((pp) => pp.id === s.periodId)
+                const cls = classes.find((c) => c.id === s.classId)
+                const sec = sections.find((sx) => sx.id === s.sectionId)
+                const subj = subjects.find((sub) => sub.id === s.subjectId)
+                const orig = teachingStaff.find((t) => t.id === s.originalTeacherId)
+                const subT = teachingStaff.find((t) => t.id === s.substituteTeacherId)
+                return (
+                  <tr key={s.id} className={s.date === todayYmd ? 'bg-amber-50/40' : ''}>
+                    <td className="font-mono text-xs whitespace-nowrap">{s.date}</td>
+                    <td className="text-sm whitespace-nowrap">
+                      {DAY_LABELS.find((d) => d.value === s.day)?.label} · {p?.name ?? '—'}{' '}
+                      <span className="text-slate-400 text-xs">({p?.startTime ?? ''}–{p?.endTime ?? ''})</span>
+                    </td>
+                    <td className="text-sm">{cls?.name}/{sec?.name}</td>
+                    <td className="text-sm">{subj?.name ?? '—'}</td>
+                    <td className="text-sm text-slate-600">
+                      {orig ? `${orig.firstName} ${orig.lastName}` : '—'}
+                    </td>
+                    <td className="text-sm font-medium text-amber-700">
+                      {subT ? `${subT.firstName} ${subT.lastName}` : '—'}
+                    </td>
+                    <td className="text-sm text-slate-600">{s.reason ?? '—'}</td>
+                    <td>
+                      <div className="flex gap-1">
+                        <button
+                          className="btn-ghost btn-sm"
+                          onClick={() => onAdd(s.timetableEntryId, s.date)}
+                          title="Edit"
+                        >
+                          <Icon.Edit />
+                        </button>
+                        <button
+                          className="btn-ghost btn-sm text-rose-600"
+                          onClick={() => onRemove(s)}
+                          title="Remove substitute"
+                        >
+                          <Icon.Trash />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
   )
 }
 
